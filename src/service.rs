@@ -11,6 +11,7 @@
 //! the same role WinHTTP played on Windows: system TLS, proxy from the
 //! environment, and no TLS stack bundled into the app.
 
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -101,33 +102,28 @@ fn fetch_today(requested_jalali: Date) -> Option<CalendarSnapshot> {
     parse_today_page(&body, requested_jalali)
 }
 
-fn plausible(date: &Date) -> bool {
-    date.year > 0 && (1..=12).contains(&date.month) && (1..=31).contains(&date.day)
-}
-
-fn read_cached_snapshot() -> Option<CalendarSnapshot> {
-    let body = std::fs::read(platform::cache_file()).ok()?;
+fn read_cached_snapshot(path: &Path) -> Option<CalendarSnapshot> {
+    let body = std::fs::read(path).ok()?;
     if body.is_empty() || body.len() > MAX_BODY_BYTES {
         return None;
     }
     let snapshot: CalendarSnapshot = serde_json::from_slice(&body).ok()?;
-    if !snapshot.valid || !plausible(&snapshot.gregorian) {
+    if !snapshot.valid || !snapshot.gregorian.is_valid() {
         return None;
     }
     Some(snapshot)
 }
 
-fn write_cached_snapshot(snapshot: &CalendarSnapshot) {
+fn write_cached_snapshot(path: &Path, snapshot: &CalendarSnapshot) {
     if !snapshot.valid {
         return;
     }
     let Ok(json) = serde_json::to_string_pretty(snapshot) else {
         return;
     };
-    let path = platform::cache_file();
     let tmp = path.with_extension("json.tmp");
     if std::fs::write(&tmp, json).is_ok() {
-        let _ = std::fs::rename(&tmp, &path);
+        let _ = std::fs::rename(&tmp, path);
     }
 }
 
@@ -141,13 +137,17 @@ struct State {
     pending_date: Date,
     last_attempt: Option<Instant>,
     snapshot: CalendarSnapshot,
-    worker: Option<std::thread::JoinHandle<()>>,
 }
 
 struct Inner {
     state: Mutex<State>,
     cond: Condvar,
+    fetch: Fetch,
+    cache: PathBuf,
 }
+
+/// Downloads and parses the page for a Jalali date.
+type Fetch = Box<dyn Fn(Date) -> Option<CalendarSnapshot> + Send + Sync>;
 
 pub struct CalendarService {
     inner: Arc<Inner>,
@@ -155,10 +155,16 @@ pub struct CalendarService {
 
 impl CalendarService {
     pub fn new() -> Self {
+        Self::with_source(Box::new(fetch_today), platform::cache_file())
+    }
+
+    fn with_source(fetch: Fetch, cache: PathBuf) -> Self {
         Self {
             inner: Arc::new(Inner {
                 state: Mutex::new(State::default()),
                 cond: Condvar::new(),
+                fetch,
+                cache,
             }),
         }
     }
@@ -172,33 +178,21 @@ impl CalendarService {
         state.stop = false;
         // Restores the cached data when it belongs to today, so a restart on
         // the same day neither downloads nor parses the page again.
-        if let Some(cached) = read_cached_snapshot() {
-            let gregorian = platform::local_today();
-            let today_jalali =
-                gregorian_to_jalali(gregorian.year, gregorian.month, gregorian.day);
-            if cached.gregorian == gregorian && cached.jalali == today_jalali {
+        if let Some(cached) = read_cached_snapshot(&self.inner.cache) {
+            if cached.gregorian == platform::local_today() {
                 state.snapshot = cached;
             }
         }
         let inner = Arc::clone(&self.inner);
-        state.worker = Some(std::thread::spawn(move || worker_loop(inner)));
+        std::thread::spawn(move || worker_loop(inner));
     }
 
+    /// Asks the worker to exit. It is not joined: a download in flight may
+    /// take many seconds and must not delay quitting.
     pub fn stop(&self) {
-        let worker = {
-            let mut state = self.inner.state.lock().unwrap();
-            if !state.started || state.stop {
-                return;
-            }
-            state.stop = true;
-            self.inner.cond.notify_all();
-            state.worker.take()
-        };
-        if let Some(handle) = worker {
-            let _ = handle.join();
-        }
         let mut state = self.inner.state.lock().unwrap();
-        state.started = false;
+        state.stop = true;
+        self.inner.cond.notify_all();
     }
 
     pub fn request_today(&self) {
@@ -212,7 +206,7 @@ impl CalendarService {
         if !state.started || state.stop {
             return;
         }
-        if state.snapshot.valid && state.snapshot.jalali == today {
+        if state.snapshot.valid && state.snapshot.gregorian == gregorian {
             return;
         }
         if (state.pending || state.busy) && state.pending_date == today {
@@ -275,9 +269,9 @@ fn worker_loop(inner: Arc<Inner>) {
             date
         };
 
-        let result = fetch_today(date);
+        let result = (inner.fetch)(date);
         if let Some(ref snapshot) = result {
-            write_cached_snapshot(snapshot);
+            write_cached_snapshot(&inner.cache, snapshot);
         }
 
         let mut state = inner.state.lock().unwrap();
@@ -300,47 +294,100 @@ fn worker_loop(inner: Arc<Inner>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    #[test]
-    fn cache_roundtrip_in_temp_dir() {
-        // Point the cache at a scratch dir via the env override the platform
-        // layer honours, then restore.
-        let dir = std::env::temp_dir().join("segah-test-cache");
-        let _ = std::fs::create_dir_all(&dir);
-        let previous = std::env::var_os("SEGAH_STATE_DIR");
-        std::env::set_var("SEGAH_STATE_DIR", &dir);
-        let snapshot = CalendarSnapshot {
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("segah-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("today.json")
+    }
+
+    fn snapshot_for(gregorian: Date) -> CalendarSnapshot {
+        CalendarSnapshot {
             valid: true,
-            jalali: Date::new(1405, 9, 4),
-            gregorian: Date::new(2026, 11, 25),
-            hijri: Date::new(1448, 6, 14),
-            jalali_month_name: "آذر".into(),
-            hijri_month_name: String::new(),
+            // Deliberately unlike the local conversion.
+            jalali: Date::new(1400, 1, 1),
+            gregorian,
             occasions: vec![Occasion {
                 text: "رویداد".into(),
                 url: "https://www.time.ir/event/1".into(),
                 holiday: true,
             }],
             holiday: true,
-        };
-        write_cached_snapshot(&snapshot);
-        let loaded = read_cached_snapshot().expect("cache loads");
-        assert_eq!(loaded, snapshot);
-        match previous {
-            Some(v) => std::env::set_var("SEGAH_STATE_DIR", v),
-            None => std::env::remove_var("SEGAH_STATE_DIR"),
+            ..Default::default()
+        }
+    }
+
+    fn wait_until(condition: impl Fn() -> bool) {
+        let start = Instant::now();
+        while !condition() {
+            assert!(start.elapsed() < Duration::from_secs(5), "timed out");
+            std::thread::sleep(Duration::from_millis(5));
         }
     }
 
     #[test]
-    fn service_starts_and_stops_without_network() {
-        let service = CalendarService::new();
+    fn fetches_once_then_serves_the_cache() {
+        let cache = scratch("fetch");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let start = |calls: Arc<AtomicUsize>| {
+            let service = CalendarService::with_source(
+                Box::new(move |_| {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Some(snapshot_for(platform::local_today()))
+                }),
+                cache.clone(),
+            );
+            service.start();
+            service.request_today();
+            service
+        };
+
+        let first = start(Arc::clone(&calls));
+        wait_until(|| first.snapshot().valid);
+        first.request_today();
+        assert!(!first.is_pending());
+
+        let second = start(Arc::clone(&calls));
+        assert_eq!(second.snapshot(), first.snapshot());
+        assert!(!second.is_pending());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn failure_leaves_the_snapshot_empty() {
+        let service = CalendarService::with_source(Box::new(|_| None), scratch("fail"));
         service.start();
         service.request_today();
-        // Snapshot may be empty (offline in the test sandbox) but must never
-        // block or panic.
-        let _ = service.snapshot();
-        let _ = service.is_pending();
+        wait_until(|| !service.is_pending());
+        assert!(!service.snapshot().valid);
+    }
+
+    #[test]
+    fn stop_does_not_wait_for_a_slow_download() {
+        let service = CalendarService::with_source(
+            Box::new(|_| {
+                std::thread::sleep(Duration::from_secs(30));
+                None
+            }),
+            scratch("slow"),
+        );
+        service.start();
+        service.request_today();
+        std::thread::sleep(Duration::from_millis(50));
+        let start = Instant::now();
         service.stop();
+        drop(service);
+        assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn damaged_cache_is_ignored() {
+        let cache = scratch("damaged");
+        std::fs::write(&cache, b"{not json").unwrap();
+        assert!(read_cached_snapshot(&cache).is_none());
+        write_cached_snapshot(&cache, &snapshot_for(Date::new(2026, 11, 25)));
+        assert!(read_cached_snapshot(&cache).is_some());
     }
 }

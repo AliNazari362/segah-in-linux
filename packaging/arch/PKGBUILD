@@ -1,0 +1,41 @@
+# Builds the checkout this file belongs to:  cd packaging/arch && makepkg -si
+pkgname=segah
+pkgver=2.0.0
+pkgrel=1
+pkgdesc="Jalali, Gregorian and Hijri dates with today's occasions in a small popover"
+arch=('x86_64')
+url="https://github.com/AliNazari362/segah-in-linux"
+license=('MIT')
+# The libx* libraries are loaded at run time by winit, so they do not show up
+# in the binary's link table. xorg-xwayland draws the popover on Wayland.
+depends=('gcc-libs' 'dbus' 'curl' 'xdg-utils' 'hicolor-icon-theme'
+         'libx11' 'libxcursor' 'libxi' 'libxrandr' 'libxkbcommon' 'libxkbcommon-x11'
+         'xorg-xwayland')
+makedepends=('rust' 'pkgconf')
+optdepends=('wl-clipboard: copy button on Wayland'
+            'xclip: copy button on X11'
+            'gnome-shell-extension-appindicator: tray icon on GNOME')
+options=('!lto')
+
+_root() { realpath "$startdir/../.."; }
+
+build() {
+  cd "$(_root)"
+  CARGO_TARGET_DIR="$srcdir/target" cargo build --release --locked
+}
+
+check() {
+  cd "$(_root)"
+  CARGO_TARGET_DIR="$srcdir/target" cargo test --release --locked
+}
+
+package() {
+  cd "$(_root)"
+  local ext="segah-clock-hover@alinazari362.github.io"
+  install -Dm755 "$srcdir/target/release/segah" "$pkgdir/usr/bin/segah"
+  install -Dm644 resources/segah.png "$pkgdir/usr/share/pixmaps/segah.png"
+  install -Dm644 packaging/segah.desktop "$pkgdir/usr/share/applications/segah.desktop"
+  install -Dm644 -t "$pkgdir/usr/share/gnome-shell/extensions/$ext" \
+    "packaging/gnome-extension/$ext/metadata.json" \
+    "packaging/gnome-extension/$ext/extension.js"
+}

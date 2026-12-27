@@ -6,7 +6,6 @@
 //! desktop (`xdg-open`, and for the clipboard `wl-copy`/`xclip`/`xsel` when
 //! present) so the app itself needs no desktop-environment libraries.
 
-use std::ffi::CStr;
 use std::io::Write;
 use std::os::raw::{c_char, c_int, c_long};
 use std::path::PathBuf;
@@ -87,7 +86,7 @@ pub fn cache_home() -> PathBuf {
 }
 
 fn runtime_dir() -> PathBuf {
-    env_path("XDG_RUNTIME_DIR").unwrap_or_else(|| std::env::temp_dir())
+    env_path("XDG_RUNTIME_DIR").unwrap_or_else(std::env::temp_dir)
 }
 
 /// Directory holding Segah's files (cache, preferences): ~/.cache/segah.
@@ -229,12 +228,15 @@ pub fn open_url(url: &str) {
     if url.is_empty() {
         return;
     }
-    let _ = Command::new("xdg-open")
+    let child = Command::new("xdg-open")
         .arg(url)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn();
+    if let Ok(child) = child {
+        reap(child);
+    }
 }
 
 /// An occasion without a page of its own is searched on Google when clicked
@@ -251,12 +253,27 @@ pub fn google_search_url(text: &str) -> String {
             b' ' => url.push('+'),
             _ => {
                 url.push('%');
-                url.push(char::from_digit(u32::from(byte / 16), 16).unwrap().to_ascii_uppercase());
-                url.push(char::from_digit(u32::from(byte % 16), 16).unwrap().to_ascii_uppercase());
+                url.push(
+                    char::from_digit(u32::from(byte / 16), 16)
+                        .unwrap()
+                        .to_ascii_uppercase(),
+                );
+                url.push(
+                    char::from_digit(u32::from(byte % 16), 16)
+                        .unwrap()
+                        .to_ascii_uppercase(),
+                );
             }
         }
     }
     url
+}
+
+/// Waits for a child in the background so it does not linger as a zombie.
+fn reap(mut child: std::process::Child) {
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
 }
 
 /// Copies text to the clipboard using whichever standard tool the desktop
@@ -271,6 +288,10 @@ pub fn copy_to_clipboard(text: &str) -> bool {
         ("xsel", &["--clipboard", "--input"]),
     ];
     for (program, args) in candidates {
+        // wl-copy starts fine on X11 but cannot copy anything there.
+        if *program == "wl-copy" && !is_wayland() {
+            continue;
+        }
         let mut child = match Command::new(program)
             .args(*args)
             .stdin(Stdio::piped())
@@ -284,37 +305,10 @@ pub fn copy_to_clipboard(text: &str) -> bool {
         if let Some(mut stdin) = child.stdin.take() {
             let _ = stdin.write_all(text.as_bytes());
         }
-        // Intentionally not waited on: the tool stays alive to own the
-        // selection. Detaching it from our process group job is unnecessary
-        // on Linux; it is reparented when we exit.
+        reap(child);
         return true;
     }
     false
-}
-
-/// Reads `TM_ZONE`-free sanity data for debugging output.
-pub fn tz_name() -> String {
-    let mut now: i64 = 0;
-    let mut tm = Tm {
-        tm_sec: 0,
-        tm_min: 0,
-        tm_hour: 0,
-        tm_mday: 0,
-        tm_mon: 0,
-        tm_year: 0,
-        tm_wday: 0,
-        tm_yday: 0,
-        tm_isdst: 0,
-        tm_gmtoff: 0,
-        tm_zone: std::ptr::null(),
-    };
-    unsafe {
-        time(&mut now);
-        if localtime_r(&now, &mut tm).is_null() || tm.tm_zone.is_null() {
-            return String::new();
-        }
-        CStr::from_ptr(tm.tm_zone).to_string_lossy().into_owned()
-    }
 }
 
 #[cfg(test)]

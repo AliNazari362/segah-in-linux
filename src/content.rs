@@ -28,8 +28,18 @@ pub struct PopoverContent {
 
 pub fn jalali_month_name(month: i32) -> &'static str {
     const NAMES: [&str; 12] = [
-        "فروردین", "اردیبهشت", "خرداد", "تیر", "مرداد", "شهریور", "مهر", "آبان", "آذر", "دی",
-        "بهمن", "اسفند",
+        "فروردین",
+        "اردیبهشت",
+        "خرداد",
+        "تیر",
+        "مرداد",
+        "شهریور",
+        "مهر",
+        "آبان",
+        "آذر",
+        "دی",
+        "بهمن",
+        "اسفند",
     ];
     match month {
         1..=12 => NAMES[(month - 1) as usize],
@@ -39,8 +49,18 @@ pub fn jalali_month_name(month: i32) -> &'static str {
 
 pub fn gregorian_month_name(month: i32) -> &'static str {
     const NAMES: [&str; 12] = [
-        "ژانویه", "فوریه", "مارس", "آوریل", "مه", "ژوئن", "ژوئیه", "اوت", "سپتامبر", "اکتبر",
-        "نوامبر", "دسامبر",
+        "ژانویه",
+        "فوریه",
+        "مارس",
+        "آوریل",
+        "مه",
+        "ژوئن",
+        "ژوئیه",
+        "اوت",
+        "سپتامبر",
+        "اکتبر",
+        "نوامبر",
+        "دسامبر",
     ];
     match month {
         1..=12 => NAMES[(month - 1) as usize],
@@ -79,14 +99,22 @@ pub fn day_of_week(date: &Date) -> i32 {
     if date.month < 3 {
         year -= 1;
     }
-    (year + year / 4 - year / 100 + year / 400 + MONTH_OFFSETS[(date.month - 1) as usize]
+    (year + year / 4 - year / 100
+        + year / 400
+        + MONTH_OFFSETS[(date.month - 1) as usize]
         + date.day)
         .rem_euclid(7)
 }
 
 pub fn weekday_name(date: &Date) -> &'static str {
     const NAMES: [&str; 7] = [
-        "یک‌شنبه", "دوشنبه", "سه‌شنبه", "چهارشنبه", "پنج‌شنبه", "جمعه", "شنبه",
+        "یک‌شنبه",
+        "دوشنبه",
+        "سه‌شنبه",
+        "چهارشنبه",
+        "پنج‌شنبه",
+        "جمعه",
+        "شنبه",
     ];
     match day_of_week(date) {
         0..=6 => NAMES[day_of_week(date) as usize],
@@ -94,13 +122,8 @@ pub fn weekday_name(date: &Date) -> &'static str {
     }
 }
 
-/// Builds the immediate local fallback (Jalali, Gregorian and an approximate
-/// Hijri date). Shown before the API responds, and the whole popover when
-/// offline.
-pub fn make_local_popover_content() -> PopoverContent {
-    make_local_popover_content_for(platform::local_today())
-}
-
+/// Builds the local fallback (Jalali, Gregorian and an approximate Hijri
+/// date): shown before the site answers, and the whole popover when offline.
 pub fn make_local_popover_content_for(gregorian: Date) -> PopoverContent {
     let jalali = gregorian_to_jalali(gregorian.year, gregorian.month, gregorian.day);
     let hijri = gregorian_to_hijri(gregorian.year, gregorian.month, gregorian.day);

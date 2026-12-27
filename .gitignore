@@ -35,3 +35,8 @@ compile_commands.json
 # Rust (Linux build)
 /target
 *.sock
+
+# makepkg outputs
+/packaging/arch/src/
+/packaging/arch/pkg/
+*.pkg.tar.*

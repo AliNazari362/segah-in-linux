@@ -61,6 +61,22 @@ pub struct HoverSource {
     last_refresh: Instant,
 }
 
+/// The `SEGAH_CLOCK=x,y,w,h` override, in physical pixels.
+pub fn clock_override() -> Option<Rect> {
+    parse_clock_spec(&std::env::var("SEGAH_CLOCK").ok()?)
+}
+
+fn parse_clock_spec(spec: &str) -> Option<Rect> {
+    let parts = spec
+        .split(',')
+        .map(|p| p.trim().parse::<i32>().ok())
+        .collect::<Option<Vec<_>>>()?;
+    match parts[..] {
+        [x, y, w, h] if w > 0 && h > 0 => Some(Rect::new(x as f32, y as f32, w as f32, h as f32)),
+        _ => None,
+    }
+}
+
 fn parse_u32_property(reply: &GetPropertyReply) -> Vec<u32> {
     if reply.format != 32 {
         if reply.format == 16 {
@@ -94,10 +110,14 @@ impl HoverSource {
         let root = conn.setup().roots[screen_num].root;
         let (root_w, root_h) = {
             let setup_root = &conn.setup().roots[screen_num];
-            (setup_root.width_in_pixels as i32, setup_root.height_in_pixels as i32)
+            (
+                setup_root.width_in_pixels as i32,
+                setup_root.height_in_pixels as i32,
+            )
         };
+        // Create missing atoms: the panel may start after Segah does.
         let atom = |name: &[u8]| -> u32 {
-            conn.intern_atom(true, name)
+            conn.intern_atom(false, name)
                 .ok()
                 .and_then(|c| c.reply().ok())
                 .map(|r| r.atom)
@@ -106,7 +126,6 @@ impl HoverSource {
         let atom_client_list = atom(b"_NET_CLIENT_LIST");
         let atom_strut_partial = atom(b"_NET_WM_STRUT_PARTIAL");
         let atom_strut = atom(b"_NET_WM_STRUT");
-        drop(atom);
         let mut source = Self {
             conn,
             root,
@@ -122,12 +141,8 @@ impl HoverSource {
         };
         source.refresh_monitors();
         source.refresh_panels();
-        if source.placements.is_empty() && source.panels.is_empty() {
-            // No panel found (e.g. a bare X session): hover will simply never
-            // trigger, but the connection is still useful for nothing else,
-            // so drop it rather than polling pointlessly.
-            return None;
-        }
+        // Kept even without a panel: at login it may not be up yet, and
+        // `pointer` looks again every second.
         Some(source)
     }
 
@@ -158,7 +173,12 @@ impl HoverSource {
             }
         }
         if monitors.is_empty() {
-            monitors.push(Rect::new(0.0, 0.0, self.root_w.max(1) as f32, self.root_h.max(1) as f32));
+            monitors.push(Rect::new(
+                0.0,
+                0.0,
+                self.root_w.max(1) as f32,
+                self.root_h.max(1) as f32,
+            ));
         }
         self.monitors = monitors;
     }
@@ -190,15 +210,10 @@ impl HoverSource {
         self.last_refresh = Instant::now();
         let mut panels: Vec<Panel> = Vec::new();
 
-        // Optional absolute override: SEGAH_CLOCK=x,y,w,h (physical pixels).
-        if let Ok(spec) = std::env::var("SEGAH_CLOCK") {
-            let parts: Vec<i32> = spec.split(',').filter_map(|p| p.trim().parse().ok()).collect();
-            if parts.len() == 4 && parts[2] > 0 && parts[3] > 0 {
-                let clock = Rect::new(parts[0] as f32, parts[1] as f32, parts[2] as f32, parts[3] as f32);
-                let monitor = self.monitor_containing(clock.x + clock.w / 2.0, clock.y + clock.h / 2.0);
-                self.placements = vec![Placement { clock, monitor }];
-                return;
-            }
+        if let Some(clock) = clock_override() {
+            let monitor = self.monitor_containing(clock.x + clock.w / 2.0, clock.y + clock.h / 2.0);
+            self.placements = vec![Placement { clock, monitor }];
+            return;
         }
 
         let clients = self.property_u32s(self.root, self.atom_client_list, 256);
@@ -211,14 +226,9 @@ impl HoverSource {
                     continue;
                 }
                 let (left, right, top, bottom) = (strut[0], strut[1], strut[2], strut[3]);
-                // _NET_WM_STRUT_PARTIAL continued: top_start_x, top_end_x,
-                // bottom_start_x, bottom_end_x, left_start_y, left_end_y,
-                // right_start_y, right_end_y live at indices 8..12 in this
-                // older layout order used by some WMs; the canonical order
-                // is left_start_y(4), left_end_y(5), right_start_y(6),
-                // right_end_y(7), top_start_x(8), top_end_x(9),
-                // bottom_start_x(10), bottom_end_x(11). Read both ranges
-                // defensively: a zero range falls back to the full edge.
+                // _NET_WM_STRUT_PARTIAL continues with start/end pairs:
+                // left (4, 5), right (6, 7), top (8, 9), bottom (10, 11).
+                // Plain _NET_WM_STRUT lacks them: use the whole edge.
                 let get = |i: usize| -> i32 { strut.get(i).copied().unwrap_or(0) as i32 };
                 if top > 0 && top <= 96 {
                     let sx = get(8);
@@ -229,7 +239,13 @@ impl HoverSource {
                         (0.0, self.root_w as f32)
                     };
                     let mon = self.monitor_containing(x + w / 2.0, top as f32 / 2.0);
-                    add_panel(&mut panels, Rect::new(mon.x + (x - mon.x).max(0.0), mon.y, w, top as f32), Edge::Top, self.root_w as f32, self.root_h as f32);
+                    add_panel(
+                        &mut panels,
+                        Rect::new(mon.x + (x - mon.x).max(0.0), mon.y, w, top as f32),
+                        Edge::Top,
+                        self.root_w as f32,
+                        self.root_h as f32,
+                    );
                 }
                 if bottom > 0 && bottom <= 96 {
                     let sx = get(10);
@@ -239,20 +255,40 @@ impl HoverSource {
                     } else {
                         (0.0, self.root_w as f32)
                     };
-                    let mon = self.monitor_containing(x + w / 2.0, self.root_h as f32 - bottom as f32 / 2.0);
+                    let mon = self
+                        .monitor_containing(x + w / 2.0, self.root_h as f32 - bottom as f32 / 2.0);
                     add_panel(
                         &mut panels,
-                        Rect::new(mon.x + (x - mon.x).max(0.0), mon.bottom() - bottom as f32, w, bottom as f32),
+                        Rect::new(
+                            mon.x + (x - mon.x).max(0.0),
+                            mon.bottom() - bottom as f32,
+                            w,
+                            bottom as f32,
+                        ),
                         Edge::Bottom,
                         self.root_w as f32,
                         self.root_h as f32,
                     );
                 }
                 if left > 0 && left <= 96 {
-                    pointer_push_vertical(&mut panels, left as f32, get(4), get(5), self, Edge::Left);
+                    pointer_push_vertical(
+                        &mut panels,
+                        left as f32,
+                        get(4),
+                        get(5),
+                        self,
+                        Edge::Left,
+                    );
                 }
                 if right > 0 && right <= 96 {
-                    pointer_push_vertical(&mut panels, right as f32, get(6), get(7), self, Edge::Right);
+                    pointer_push_vertical(
+                        &mut panels,
+                        right as f32,
+                        get(6),
+                        get(7),
+                        self,
+                        Edge::Right,
+                    );
                 }
                 break; // strut_partial used when present; don't also read _STRUT
             }
@@ -262,10 +298,8 @@ impl HoverSource {
             .iter()
             .map(|panel| {
                 let clock = clock_rect_for_panel(panel, &platform::current_desktop());
-                let monitor = self.monitor_containing(
-                    clock.x + clock.w / 2.0,
-                    clock.y + clock.h / 2.0,
-                );
+                let monitor =
+                    self.monitor_containing(clock.x + clock.w / 2.0, clock.y + clock.h / 2.0);
                 Placement { clock, monitor }
             })
             .collect();
@@ -289,8 +323,14 @@ impl HoverSource {
 
 fn add_panel(panels: &mut Vec<Panel>, rect: Rect, edge: Edge, root_w: f32, root_h: f32) {
     let (long_ok, thick_ok) = match edge {
-        Edge::Top | Edge::Bottom => (rect.w >= 80.0 && rect.w <= root_w + 4.0, rect.h >= 16.0 && rect.h <= 96.0),
-        Edge::Left | Edge::Right => (rect.h >= 80.0 && rect.h <= root_h + 4.0, rect.w >= 16.0 && rect.w <= 96.0),
+        Edge::Top | Edge::Bottom => (
+            rect.w >= 80.0 && rect.w <= root_w + 4.0,
+            rect.h >= 16.0 && rect.h <= 96.0,
+        ),
+        Edge::Left | Edge::Right => (
+            rect.h >= 80.0 && rect.h <= root_h + 4.0,
+            rect.w >= 16.0 && rect.w <= 96.0,
+        ),
     };
     if !long_ok || !thick_ok {
         return;
@@ -327,7 +367,13 @@ fn pointer_push_vertical(
         _ => mon.x,
     };
     let rect = Rect::new(x, mon.y + (y - mon.y).max(0.0), thickness, h);
-    add_panel(panels, rect, edge, source.root_w as f32, source.root_h as f32);
+    add_panel(
+        panels,
+        rect,
+        edge,
+        source.root_w as f32,
+        source.root_h as f32,
+    );
 }
 
 /// Where the clock lives on a panel: GNOME's top bar carries its clock in
@@ -335,7 +381,9 @@ fn pointer_push_vertical(
 /// at the right end; side panels at the bottom end.
 fn clock_rect_for_panel(panel: &Panel, desktop: &str) -> Rect {
     let r = panel.rect;
-    let gnome = desktop.split([':', '_']).any(|part| part.eq_ignore_ascii_case("GNOME"));
+    let gnome = desktop
+        .split([':', '_'])
+        .any(|part| part.eq_ignore_ascii_case("GNOME"));
     match panel.edge {
         Edge::Top if gnome => {
             let w = 180.0f32.min(r.w);
@@ -353,5 +401,29 @@ fn clock_rect_for_panel(panel: &Panel, desktop: &str) -> Rect {
             let h = 120.0f32.min(r.h);
             Rect::new(r.x, r.bottom() - h - 8.0, r.w, h)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clock_spec() {
+        let rect = parse_clock_spec("10, 0,180,36").unwrap();
+        assert_eq!((rect.x, rect.w, rect.h), (10.0, 180.0, 36.0));
+        for bad in ["", "1,2,3", "1,2,0,4", "1,x,2,3,4", "1,2,3,4,5"] {
+            assert!(parse_clock_spec(bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn gnome_clock_is_centred_and_others_sit_right() {
+        let panel = Panel {
+            rect: Rect::new(0.0, 0.0, 1920.0, 32.0),
+            edge: Edge::Top,
+        };
+        assert_eq!(clock_rect_for_panel(&panel, "GNOME").x, 870.0);
+        assert_eq!(clock_rect_for_panel(&panel, "XFCE").x, 1782.0);
     }
 }

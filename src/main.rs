@@ -21,11 +21,13 @@
 
 mod app;
 mod calendar;
+mod cli;
 mod content;
 mod hover;
 mod html_parse;
 mod motion;
 mod platform;
+mod present;
 mod render;
 mod service;
 mod tray;
@@ -36,6 +38,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use calendar::Date;
+use cli::Command;
 use content::PopoverContent;
 use render::{Rect, TextSys};
 use service::Occasion;
@@ -70,100 +73,6 @@ On X11 the popover opens by hovering the panel clock. On Wayland use the
 tray icon or bind `segah --toggle` to a shortcut (GNOME Settings →
 Keyboard → Custom Shortcuts).
 ";
-
-#[derive(Debug, Clone)]
-enum Command {
-    Daemon { reveal: bool },
-    Toggle,
-    Show,
-    Hide,
-    About,
-    Exit,
-    Autostart(Option<String>),
-    RenderPopover { out: String, sample: String, scale: f32 },
-    RenderAbout { out: String, scale: f32 },
-    Help,
-    Version,
-}
-
-fn parse_args() -> Result<Command, String> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let mut i = 0;
-    let mut out: Option<String> = None;
-    let mut sample = "default".to_string();
-    let mut scale: f32 = 1.0;
-    while i < args.len() {
-        let arg = args[i].as_str();
-        let mut take_value = |name: &str, i: &mut usize| -> Result<String, String> {
-            if let Some(v) = arg.strip_prefix(&format!("{name}=")) {
-                return Ok(v.to_string());
-            }
-            *i += 1;
-            args.get(*i).cloned().ok_or_else(|| format!("{name} needs a value"))
-        };
-        match arg {
-            "--help" | "-h" => return Ok(Command::Help),
-            "--version" | "-V" => return Ok(Command::Version),
-            "--toggle" => return Ok(Command::Toggle),
-            "--show" => return Ok(Command::Show),
-            "--hide" => return Ok(Command::Hide),
-            "--about" => return Ok(Command::About),
-            "--exit" => return Ok(Command::Exit),
-            "--reveal" | "--after-install" => return Ok(Command::Daemon { reveal: true }),
-            "--autostart" => {
-                let value = args.get(i + 1).filter(|v| !v.starts_with('-')).cloned();
-                return Ok(Command::Autostart(value));
-            }
-            "--render-popover" => {
-                let value = take_value("--render-popover", &mut i)?;
-                out = Some(value);
-            }
-            "--render-about" => {
-                let value = take_value("--render-about", &mut i)?;
-                // Handled after the loop together with --scale/--sample.
-                return Ok(finish_render(args, i, value, true));
-            }
-            "--sample" => {
-                sample = take_value("--sample", &mut i)?;
-            }
-            "--scale" => {
-                let v = take_value("--scale", &mut i)?;
-                scale = v.parse().map_err(|_| "invalid --scale value".to_string())?;
-            }
-            other if other.starts_with("--render-popover=") => {
-                out = Some(other["--render-popover=".len()..].to_string());
-            }
-            other if other.starts_with("--render-about=") => {
-                return Ok(Command::RenderAbout {
-                    out: other["--render-about=".len()..].to_string(),
-                    scale,
-                });
-            }
-            other => return Err(format!("unknown argument: {other}")),
-        }
-        i += 1;
-    }
-    if let Some(out) = out {
-        return Ok(Command::RenderPopover { out, sample, scale });
-    }
-    Ok(Command::Daemon { reveal: false })
-}
-
-/// Parses trailing `--scale` for `--render-about <out>` (order-independent).
-fn finish_render(args: Vec<String>, mut i: usize, out: String, _about: bool) -> Command {
-    let mut scale: f32 = 1.0;
-    while i < args.len() {
-        if args[i] == "--scale" {
-            if let Some(v) = args.get(i + 1) {
-                scale = v.parse().unwrap_or(1.0);
-            }
-        } else if let Some(v) = args[i].strip_prefix("--scale=") {
-            scale = v.parse().unwrap_or(1.0);
-        }
-        i += 1;
-    }
-    Command::RenderAbout { out, scale }
-}
 
 fn send_remote(socket: &std::path::Path, word: &str) -> bool {
     let Ok(mut stream) = UnixStream::connect(socket) else {
@@ -215,7 +124,10 @@ fn run_daemon(socket: std::path::PathBuf, reveal: bool, show_about: bool) -> i32
     {
         Ok(event_loop) => event_loop,
         Err(err) => {
-            eprintln!("segah: could not create the event loop: {err}");
+            eprintln!("segah: could not connect to the display: {err}");
+            if platform::is_wayland() {
+                eprintln!("segah: XWayland is required (package xorg-xwayland)");
+            }
             return 1;
         }
     };
@@ -314,7 +226,14 @@ fn render_sample_about(out: &str, scale: f32) -> i32 {
     let mut ts = TextSys::new();
     let anchor = Rect::new(1200.0, 1040.0, 80.0, 36.0);
     let monitor = Rect::new(0.0, 0.0, 1280.0, 1080.0);
-    let card = render::render_about(&mut ts, anchor, monitor, scale, render::AboutTarget::None, false);
+    let card = render::render_about(
+        &mut ts,
+        anchor,
+        monitor,
+        scale,
+        render::AboutTarget::None,
+        false,
+    );
     match card.pixmap.save_png(out) {
         Ok(()) => {
             println!(
@@ -335,7 +254,7 @@ fn main() {
 }
 
 fn real_main() -> i32 {
-    let command = match parse_args() {
+    let command = match cli::parse(std::env::args().skip(1)) {
         Ok(cmd) => cmd,
         Err(err) => {
             eprintln!("segah: {err}\n\n{HELP}");
@@ -353,19 +272,19 @@ fn real_main() -> i32 {
             println!("segah {VERSION}");
             0
         }
-        Command::Autostart(value) => match value.as_deref() {
-            Some("on") | Some("true") | Some("1") => {
-                if platform::set_autostart(true) { 0 } else { 1 }
-            }
-            Some("off") | Some("false") | Some("0") => {
-                if platform::set_autostart(false) { 0 } else { 1 }
-            }
-            _ => {
-                println!("{}", if platform::autostart_enabled() { "on" } else { "off" });
-                0
-            }
-        },
-        Command::RenderPopover { out, sample, scale } => render_sample_popover(&out, &sample, scale),
+        Command::Autostart(Some(enabled)) => i32::from(!platform::set_autostart(enabled)),
+        Command::Autostart(None) => {
+            let state = if platform::autostart_enabled() {
+                "on"
+            } else {
+                "off"
+            };
+            println!("{state}");
+            0
+        }
+        Command::RenderPopover { out, sample, scale } => {
+            render_sample_popover(&out, &sample, scale)
+        }
         Command::RenderAbout { out, scale } => render_sample_about(&out, scale),
         Command::Daemon { reveal } => run_daemon(socket, reveal, false),
         Command::Toggle => {

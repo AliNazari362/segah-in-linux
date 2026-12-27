@@ -4,7 +4,7 @@
 //! extension. Clicking the icon toggles the popover at the click point;
 //! the menu offers the same commands as the Windows tray menu had.
 //!
-//! The tray runs on its own thread with its own Tokio runtime and talks to
+//! The tray runs on its own thread and talks to
 //! the window thread over an mpsc channel, so it adds no latency to the UI.
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -26,7 +26,7 @@ pub enum TrayMsg {
 const ICON_ARGB: &[u8] = include_bytes!("../assets/tray-icon.argb");
 const ICON_SIZE: i32 = 48;
 
-struct SegahTray {
+pub struct SegahTray {
     tx: mpsc::Sender<TrayMsg>,
     autostart: Arc<AtomicBool>,
 }
@@ -102,25 +102,21 @@ impl Tray for SegahTray {
     }
 }
 
-/// Spawns the tray on a background thread. Messages arrive on `tx`'s
+/// Lets the app redraw the menu after a setting changes.
+pub struct TrayHandle(ksni::Handle<SegahTray>);
+
+impl TrayHandle {
+    pub fn update(&self, change: impl FnOnce(&mut SegahTray)) {
+        self.0.update(change);
+    }
+}
+
+/// Registers the tray icon on ksni's own thread. Messages arrive on `tx`'s
 /// channel; `autostart` is shared with the app so the menu's checkmark
 /// always reflects reality.
-pub fn spawn(
-    tx: mpsc::Sender<TrayMsg>,
-    autostart: Arc<AtomicBool>,
-) -> Option<std::thread::JoinHandle<()>> {
-    std::thread::Builder::new()
-        .name("segah-tray".to_string())
-        .spawn(move || {
-            let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            else {
-                return;
-            };
-            let service = ksni::TrayService::new(SegahTray { tx, autostart });
-            service.spawn();
-            let _ = runtime.block_on(std::future::pending::<()>());
-        })
-        .ok()
+pub fn spawn(tx: mpsc::Sender<TrayMsg>, autostart: Arc<AtomicBool>) -> TrayHandle {
+    let service = ksni::TrayService::new(SegahTray { tx, autostart });
+    let handle = service.handle();
+    service.spawn();
+    TrayHandle(handle)
 }
