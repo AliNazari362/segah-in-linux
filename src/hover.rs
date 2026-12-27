@@ -170,7 +170,7 @@ impl HoverSource {
         }
         match self
             .conn
-            .get_property(false, window, atom, AtomEnum::CARDINAL.into(), 0, max_units)
+            .get_property(false, window, atom, AtomEnum::CARDINAL, 0, max_units)
             .ok()
             .and_then(|c| c.reply().ok())
         {

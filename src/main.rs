@@ -202,7 +202,7 @@ fn claim_socket(socket: &std::path::Path, word: &str) -> SocketClaim {
     SocketClaim::AlreadyRunning
 }
 
-fn run_daemon(socket: std::path::Path, reveal: bool, show_about: bool) -> i32 {
+fn run_daemon(socket: std::path::PathBuf, reveal: bool, show_about: bool) -> i32 {
     let listener = match claim_socket(&socket, "toggle") {
         SocketClaim::Listener(listener) => listener,
         SocketClaim::AlreadyRunning => return 0,
@@ -294,7 +294,7 @@ fn render_sample_popover(out: &str, sample: &str, scale: f32) -> i32 {
     let content = sample_content(sample);
     let clock = Rect::new(1200.0, 1040.0, 80.0, 36.0);
     let monitor = Rect::new(0.0, 0.0, 1280.0, 1080.0);
-    let card = render::render_popover(&mut ts, &content, &clock, &monitor, scale, None, false);
+    let card = render::render_popover(&mut ts, &content, clock, monitor, scale, None, false);
     match card.pixmap.save_png(out) {
         Ok(()) => {
             println!(

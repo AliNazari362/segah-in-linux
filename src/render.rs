@@ -1309,7 +1309,7 @@ mod tests {
         let content = make_local_popover_content_for(Date::new(2026, 11, 27));
         let clock = Rect::new(1200.0, 1040.0, 80.0, 36.0);
         let monitor = Rect::new(0.0, 0.0, 1280.0, 1080.0);
-        let card = render_popover(&mut ts, &content, &clock, &monitor, 1.0, None, false);
+        let card = render_popover(&mut ts, &content, clock, monitor, 1.0, None, false);
         assert!(card.window_size.0 >= 340);
         assert!(card.window_size.1 > 100);
         // Corner outside the rounded card is transparent; centre is opaque.

@@ -112,15 +112,15 @@ pub fn spawn(
     std::thread::Builder::new()
         .name("segah-tray".to_string())
         .spawn(move || {
-            let runtime = tokio::runtime::Builder::new_current_thread()
+            let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
-                .ok()?;
+            else {
+                return;
+            };
             let service = ksni::TrayService::new(SegahTray { tx, autostart });
             service.spawn();
             let _ = runtime.block_on(std::future::pending::<()>());
-            Some(())
         })
         .ok()
-    .map(|h| h)
 }
