@@ -103,14 +103,18 @@ impl HoverSource {
                 .map(|r| r.atom)
                 .unwrap_or(0)
         };
+        let atom_client_list = atom(b"_NET_CLIENT_LIST");
+        let atom_strut_partial = atom(b"_NET_WM_STRUT_PARTIAL");
+        let atom_strut = atom(b"_NET_WM_STRUT");
+        drop(atom);
         let mut source = Self {
             conn,
             root,
             root_w,
             root_h,
-            atom_client_list: atom(b"_NET_CLIENT_LIST"),
-            atom_strut_partial: atom(b"_NET_WM_STRUT_PARTIAL"),
-            atom_strut: atom(b"_NET_WM_STRUT"),
+            atom_client_list,
+            atom_strut_partial,
+            atom_strut,
             panels: Vec::new(),
             placements: Vec::new(),
             monitors: Vec::new(),
