@@ -1,0 +1,40 @@
+[package]
+name = "segah"
+version = "2.0.0"
+edition = "2021"
+rust-version = "1.82"
+description = "Linux port of Segah: Jalali, Gregorian and Hijri dates with today's occasions, in a small taskbar popover (Rust, X11 hover + Wayland friendly)"
+license = "MIT"
+homepage = "https://github.com/AliNazari362/segah-in-linux"
+
+# The original Windows implementation in C++ lives next to these Rust sources
+# (src/*.cpp, src/**/*.cpp) and is untouched; this crate is the Linux rewrite.
+[[bin]]
+name = "segah"
+path = "src/main.rs"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+
+[dependencies]
+# Windowing: works on both X11 and Wayland, no desktop-environment libraries.
+winit = "0.30"
+# CPU framebuffer presentation on top of winit windows (transparent popups).
+softbuffer = "0.4"
+# 2D raster drawing of the card (the Direct2D equivalent).
+tiny-skia = { version = "0.11", features = ["png"] }
+# Text shaping/layout (HarfBuzz + FriBidi inside): Persian RTL, wrapping.
+# Pinned: the API surface used here (Buffer/FontSystem/Cache) is the 0.12 one.
+cosmic-text = "=0.12.1"
+# Direct X11 protocol (pure Rust): pointer polling and panel detection used
+# for the hover-over-the-clock behaviour on X11 sessions.
+x11rb = { version = "0.13", features = ["randr"] }
+# StatusNotifierItem tray icon over D-Bus: KDE/Xfce natively, GNOME with the
+# AppIndicator extension. Pure D-Bus, no GTK/AppIndicator C libraries.
+ksni = "0.2"
+tokio = { version = "1", features = ["rt"] }
+# Only for the on-disk cache of today's parsed time.ir snapshot.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

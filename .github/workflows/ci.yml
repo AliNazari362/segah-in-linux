@@ -1,0 +1,77 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  linux:
+    name: Build, test and render (Linux)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libxcb1-dev libxkbcommon-dev libwayland-dev libegl1-mesa-dev \
+            libx11-dev xvfb curl
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run tests
+        run: cargo test
+
+      - name: Build the release binary
+        run: cargo build --release
+
+      - name: Render sample cards (visual check)
+        run: |
+          ./target/release/segah --render-popover popover.png
+          ./target/release/segah --render-popover popover-holiday.png --sample holiday
+          ./target/release/segah --render-popover popover-offline.png --sample offline
+          ./target/release/segah --render-popover popover-many.png --sample many
+          ./target/release/segah --render-popover popover-2x.png --scale 2
+          ./target/release/segah --render-about about.png
+
+      - name: Headless daemon smoke test (Xvfb)
+        run: |
+          cat > /tmp/smoke.sh <<'EOS'
+          set -eu
+          ./target/release/segah &
+          APP=$!
+          trap 'kill $APP 2>/dev/null || true' EXIT
+          sleep 3
+          ./target/release/segah --toggle
+          sleep 2
+          ./target/release/segah --show
+          sleep 1
+          ./target/release/segah --about
+          sleep 2
+          ./target/release/segah --hide
+          sleep 1
+          ./target/release/segah --exit
+          wait $APP
+          EOS
+          export SEGAH_SOCKET="$RUNNER_TEMP/segah.sock"
+          export SEGAH_STATE_DIR="$RUNNER_TEMP/segah-state"
+          export SEGAH_NO_TRAY=1
+          xvfb-run -a -s "-screen 0 1280x800x24" bash /tmp/smoke.sh
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: segah-linux
+          if-no-files-found: warn
+          path: |
+            target/release/segah
+            Cargo.lock
+            popover.png
+            popover-holiday.png
+            popover-offline.png
+            popover-many.png
+            popover-2x.png
+            about.png
