@@ -65,7 +65,7 @@ the site is unavailable.
 
 ```bash
 sudo pacman -S --needed rust cargo curl xdg-utils hicolor-icon-theme \
-  wayland libxcb libxkbcommon git
+  wayland libxcb libxkbcommon libxkbcommon-x11 git
 git clone https://github.com/AliNazari362/segah-in-linux.git
 cd segah-in-linux
 cargo build --release

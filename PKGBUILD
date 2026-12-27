@@ -7,9 +7,10 @@ arch=('x86_64')
 url="https://github.com/AliNazari362/segah-in-linux"
 license=('MIT')
 # curl fetches time.ir once a day (cached afterwards); xdg-open opens links.
-# wayland/libxcb/libxkbcommon are the window-system libraries winit links to;
+# wayland/libxcb/libxkbcommon(-x11) are the window-system libraries winit
+# links to (the -x11 part is dlopen'ed by winit's X11 backend);
 # none of them is tied to a particular desktop environment.
-depends=('curl' 'xdg-utils' 'hicolor-icon-theme' 'wayland' 'libxcb' 'libxkbcommon')
+depends=('curl' 'xdg-utils' 'hicolor-icon-theme' 'wayland' 'libxcb' 'libxkbcommon' 'libxkbcommon-x11')
 makedepends=('rust' 'cargo' 'git')
 source=("git+https://github.com/AliNazari362/segah-in-linux.git#tag=v$pkgver")
 sha256sums=('SKIP')
