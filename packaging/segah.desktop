@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Segah
+GenericName=Calendar
+Comment=Jalali, Gregorian and Hijri dates with today's occasions
+Exec=segah --toggle
+Icon=segah
+Terminal=false
+Categories=Utility;Clock;
+Keywords=date;calendar;jalali;persian;hijri;
+StartupNotify=false
