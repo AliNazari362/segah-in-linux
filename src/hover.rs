@@ -95,7 +95,8 @@ impl HoverSource {
         let setup_root = &conn.setup().roots[screen_num];
         let atom = |name: &[u8]| -> u32 {
             conn.intern_atom(true, name)
-                .and_then(|c| c.reply())
+                .ok()
+                .and_then(|c| c.reply().ok())
                 .map(|r| r.atom)
                 .unwrap_or(0)
         };
@@ -125,9 +126,19 @@ impl HoverSource {
 
     fn refresh_monitors(&mut self) {
         let mut monitors = Vec::new();
-        if let Ok(reply) = self.conn.randr_get_screen_resources_current(self.root).and_then(|c| c.reply()) {
+        if let Some(reply) = self
+            .conn
+            .randr_get_screen_resources_current(self.root)
+            .ok()
+            .and_then(|c| c.reply().ok())
+        {
             for crtc in reply.crtcs {
-                if let Ok(info) = self.conn.randr_get_crtc_info(crtc, 0).and_then(|c| c.reply()) {
+                if let Some(info) = self
+                    .conn
+                    .randr_get_crtc_info(crtc, 0)
+                    .ok()
+                    .and_then(|c| c.reply().ok())
+                {
                     if info.width > 0 && info.height > 0 {
                         monitors.push(Rect::new(
                             info.x as f32,
@@ -160,10 +171,11 @@ impl HoverSource {
         match self
             .conn
             .get_property(false, window, atom, AtomEnum::CARDINAL.into(), 0, max_units)
-            .and_then(|c| c.reply())
+            .ok()
+            .and_then(|c| c.reply().ok())
         {
-            Ok(reply) => parse_u32_property(&reply),
-            Err(_) => Vec::new(),
+            Some(reply) => parse_u32_property(&reply),
+            None => Vec::new(),
         }
     }
 
@@ -264,7 +276,7 @@ impl HoverSource {
             self.refresh_panels();
         }
         let reply = self.conn.query_pointer(self.root).ok()?.reply().ok()?;
-        Some((reply.root_x as i32, reply.root_y as i32, reply.mask))
+        Some((reply.root_x as i32, reply.root_y as i32, reply.mask.into()))
     }
 }
 

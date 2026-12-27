@@ -235,7 +235,7 @@ impl App {
             return;
         };
         let xcb_window = match handle.as_raw() {
-            RawWindowHandle::Xcb(xcb) => xcb.window,
+            RawWindowHandle::Xcb(xcb) => xcb.window.get(),
             _ => return,
         };
         let Ok(cookie) = conn.intern_atom(false, b"WM_HINTS") else {

@@ -375,11 +375,12 @@ impl TextSys {
 }
 
 fn blend_pixel(pixmap: &mut Pixmap, x: i32, y: i32, w: u32, h: u32, c: TextColor) {
-    let alpha = c.a as u32;
+    let alpha = c.a() as u32;
     if alpha == 0 {
         return;
     }
     let (sw, sh) = (pixmap.width(), pixmap.height());
+    let inv = 255 - alpha;
     for dy in 0..h {
         for dx in 0..w {
             let px = x + dx as i32;
@@ -387,19 +388,21 @@ fn blend_pixel(pixmap: &mut Pixmap, x: i32, y: i32, w: u32, h: u32, c: TextColor
             if px < 0 || py < 0 || px as u32 >= sw || py as u32 >= sh {
                 continue;
             }
-            if let Some(pixel) = pixmap.pixel_mut(px as u32, py as u32) {
-                // `c` carries the text colour; its alpha is the glyph
-                // coverage. Blend source-over in premultiplied space.
-                let inv = 255 - alpha;
-                let out = PremultipliedColorU8::from_rgba(
-                    ((c.r as u32 * alpha) / 255 + pixel.red() as u32 * inv / 255) as u8,
-                    ((c.g as u32 * alpha) / 255 + pixel.green() as u32 * inv / 255) as u8,
-                    ((c.b as u32 * alpha) / 255 + pixel.blue() as u32 * inv / 255) as u8,
-                    (alpha + pixel.alpha() as u32 * inv / 255) as u8,
-                );
-                if let Some(out) = out {
-                    *pixel = out;
-                }
+            let idx = py as usize * sw as usize + px as usize;
+            let pixels = pixmap.pixels_mut();
+            if idx >= pixels.len() {
+                continue;
+            }
+            // `c` carries the text colour; its alpha is the glyph coverage.
+            // Blend source-over in premultiplied space.
+            let dst = pixels[idx];
+            if let Some(out) = PremultipliedColorU8::from_rgba(
+                ((c.r() as u32 * alpha) / 255 + dst.red() as u32 * inv / 255) as u8,
+                ((c.g() as u32 * alpha) / 255 + dst.green() as u32 * inv / 255) as u8,
+                ((c.b() as u32 * alpha) / 255 + dst.blue() as u32 * inv / 255) as u8,
+                (alpha + dst.alpha() as u32 * inv / 255) as u8,
+            ) {
+                pixels[idx] = out;
             }
         }
     }
