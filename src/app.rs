@@ -884,12 +884,25 @@ impl ApplicationHandler<UserEvent> for App {
         // borrows the Context. Leak the Context once (it lives as long as
         // the window, i.e. forever for this daemon) so the Surface has a
         // stable context to point at.
-        let context: &'static softbuffer::Context<Arc<Window>> = Box::leak(Box::new(
-            softbuffer::Context::new(window.clone()).expect("softbuffer context"),
-        ));
-        let surface =
-            softbuffer::Surface::new(context, window.clone()).expect("softbuffer surface");
-        self.surface = Some(surface);
+        let context = match softbuffer::Context::new(window.clone()) {
+            Ok(context) => context,
+            Err(err) => {
+                eprintln!("segah: could not create the drawing context: {err}");
+                target.exit();
+                return;
+            }
+        };
+        let context: &'static softbuffer::Context<Arc<Window>> = Box::leak(Box::new(context));
+        match softbuffer::Surface::new(context, window.clone()) {
+            Ok(surface) => self.surface = Some(surface),
+            Err(err) => {
+                // e.g. an X11 server without a 32-bit ARGB visual: nothing
+                // sensible to draw into, so exit cleanly instead of dying.
+                eprintln!("segah: could not create the drawing surface: {err}");
+                target.exit();
+                return;
+            }
+        }
 
         self.text = Some(TextSys::new());
 

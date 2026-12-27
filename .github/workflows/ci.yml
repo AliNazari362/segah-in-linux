@@ -91,8 +91,8 @@ jobs:
               except OSError:
                   continue
               b64 = base64.b64encode(data).decode()
-              for i in range(0, len(b64), 16000):
-                  print(f"::warning::IMG:{name}:{i//16000}:{b64[i:i+16000]}")
+              for i in range(0, len(b64), 4000):
+                  print(f"::warning::IMG:{name}:{i//4000}:{b64[i:i+4000]}")
               print(f"::warning::IMG:{name}:DONE:{len(data)}:{len(b64)}")
           PYEOF
 
@@ -133,7 +133,7 @@ jobs:
           export SEGAH_STATE_DIR="$RUNNER_TEMP/segah-state"
           export SEGAH_NO_TRAY=1
           set +e
-          xvfb-run -a -s "-screen 0 1280x800x24" bash /tmp/smoke.sh > /tmp/smoke.log 2>&1
+          xvfb-run -a -s "-screen 0 1280x800x32" bash /tmp/smoke.sh > /tmp/smoke.log 2>&1
           SMOKE_RC=$?
           set -e
           echo "--- daemon log ---" >> /tmp/smoke.log
