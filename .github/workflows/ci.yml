@@ -39,9 +39,15 @@ jobs:
           lines = text.splitlines()
           emitted = 0
           i = 0
+          def is_failure(line):
+              return (
+                  line.startswith('error')
+                  or 'FAILED' in line
+                  or 'panicked at' in line
+              )
           while i < len(lines) and emitted < 40:
               line = lines[i]
-              if line.startswith('error'):
+              if is_failure(line):
                   block = [line]
                   j = i + 1
                   while j < len(lines) and len(block) < 7 and lines[j].strip():
