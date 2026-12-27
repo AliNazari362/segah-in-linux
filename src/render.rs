@@ -9,8 +9,8 @@
 //! using the same embedded Vazirmatn UI font as the Windows build.
 
 use cosmic_text::{
-    Attrs, Buffer, Color as TextColor, Family, FontSystem, Metrics, Shaping, SwashCache,
-    Wrap,
+    Attrs, Buffer, Color as TextColor, Family, FontSystem, LayoutGlyph, Metrics, Shaping,
+    SwashCache, Wrap,
 };
 use tiny_skia::{
     Color, FillRule, GradientStop, LinearGradient, Paint, Path, PathBuilder, Pixmap, Point,
@@ -199,7 +199,7 @@ impl TextSys {
         if text.is_empty() {
             return Measured::default();
         }
-        let mut buffer = self.make_buffer(text, size, line_factor, wrap_width, TEXT);
+        let buffer = self.make_buffer(text, size, line_factor, wrap_width, TEXT);
         let mut width = 0f32;
         let mut lines = 0u32;
         let mut first_baseline = size * 0.8;
@@ -218,38 +218,15 @@ impl TextSys {
         }
     }
 
-    /// Draws a single-line buffer at `origin` (device px) and returns nothing.
-    fn draw_line(
-        &mut self,
-        pixmap: &mut Pixmap,
-        text: &str,
-        size: f32,
-        line_factor: f32,
-        color: (u8, u8, u8),
-        origin: (f32, f32),
-    ) {
-        if text.is_empty() {
-            return;
-        }
-        let mut buffer = self.make_buffer(text, size, line_factor, None, color);
-        let ox = origin.0.round() as i32;
-        let oy = origin.1.round() as i32;
-        let text_color = TextColor::rgb(color.0, color.1, color.2);
-        buffer.draw(
-            &mut self.font_system,
-            &mut self.cache,
-            text_color,
-            |x, y, w, h, c| {
-                blend_pixel(pixmap, ox + x, oy + y, w, h, c);
-            },
-        );
-    }
-
-    /// Draws a block of text. With `wrap_width = Some(w)` the text wraps at
-    /// `w` and lines are aligned to the right when `align_right` (the whole
-    /// card reads right-to-left), else to the left. Lines are drawn one by
-    /// one so alignment is exact regardless of the layout engine's defaults.
-    /// Returns the measured size of the block.
+    /// Draws a block of text with its left edge at `origin`. With
+    /// `wrap_width = Some(w)` the text wraps at `w`, and `align_right` keeps
+    /// every line flush with the right side of that box.
+    ///
+    /// The layout engine right-aligns right-to-left paragraphs inside the
+    /// buffer width, so glyph positions are not relative to the text itself.
+    /// Each line is therefore normalised by its leftmost glyph before it is
+    /// painted; without this, Persian text lands outside the card.
+    #[allow(clippy::too_many_arguments)]
     pub fn draw_block(
         &mut self,
         pixmap: &mut Pixmap,
@@ -264,59 +241,34 @@ impl TextSys {
         if text.is_empty() {
             return Measured::default();
         }
-        let Some(wrap_w) = wrap_width else {
-            let m = self.measure(text, size, line_factor, None);
-            self.draw_line(pixmap, text, size, line_factor, color, origin);
-            return m;
-        };
-
-        // Lay the whole block out wrapped, to learn its lines.
-        let mut buffer = self.make_buffer(text, size, line_factor, Some(wrap_w), color);
-        let mut lines: Vec<(String, f32, f32)> = Vec::new(); // (text, line_y, width)
-        let mut first_baseline = size * 0.8;
-        let mut seen_first = false;
+        let buffer = self.make_buffer(text, size, line_factor, wrap_width, color);
+        let text_color = TextColor::rgb(color.0, color.1, color.2);
+        let mut measured = Measured::default();
+        let mut lines = 0u32;
         for run in buffer.layout_runs() {
-            let glyphs = run.glyphs;
-            if glyphs.is_empty() {
-                continue;
+            if lines == 0 {
+                measured.first_baseline = run.line_y;
             }
-            let start = glyphs.first().map(|g| g.start).unwrap_or(0);
-            let end = glyphs.last().map(|g| g.end).unwrap_or(start);
-            if end <= start || end > text.len() {
-                continue;
-            }
-            let line_text: String = text[start..end].trim_end().to_string();
-            if !seen_first {
-                first_baseline = run.line_y;
-                seen_first = true;
-            }
-            let width = glyphs.iter().map(|g| g.x + g.w).fold(0f32, f32::max);
-            lines.push((line_text, run.line_top, width));
-        }
-        let line_height = size * line_factor;
-        let height = lines.len() as f32 * line_height;
-        let width = lines.iter().map(|l| l.2).fold(0f32, f32::max);
-
-        for (line_text, line_y, line_width) in &lines {
-            let lx = if align_right {
-                origin.0 + wrap_w - line_width
-            } else {
-                origin.0
+            lines += 1;
+            let (left, width) = run_extent(run.glyphs);
+            measured.width = measured.width.max(width);
+            let target = match wrap_width {
+                Some(box_width) if align_right => origin.0 + box_width - width,
+                _ => origin.0,
             };
-            self.draw_line(
-                pixmap,
-                line_text,
-                size,
-                line_factor,
-                color,
-                (lx, origin.1 + *line_y),
-            );
+            let offset = (target - left, origin.1 + run.line_y);
+            for glyph in run.glyphs {
+                let physical = glyph.physical(offset, 1.0);
+                self.cache.with_pixels(
+                    &mut self.font_system,
+                    physical.cache_key,
+                    text_color,
+                    |x, y, c| blend_pixel(pixmap, physical.x + x, physical.y + y, 1, 1, c),
+                );
+            }
         }
-        Measured {
-            width,
-            height,
-            first_baseline,
-        }
+        measured.height = lines as f32 * size * line_factor;
+        measured
     }
 
     /// Rectangle (relative to the block origin) covered by `needle` inside
@@ -338,27 +290,21 @@ impl TextSys {
             .chars()
             .find(|c| c.is_alphabetic())
             .is_some_and(|c| ('\u{0590}'..='\u{08FF}').contains(&c));
-        let mut buffer = self.make_buffer(text, size, line_factor, wrap_width, TEXT);
+        let buffer = self.make_buffer(text, size, line_factor, wrap_width, TEXT);
         let mut min_x = f32::MAX;
         let mut max_x = 0f32;
         let mut line_y = 0f32;
-        let mut shift = 0f32;
         for run in buffer.layout_runs() {
-            let line_width = run
-                .glyphs
-                .iter()
-                .map(|g| g.x + g.w)
-                .fold(0f32, f32::max);
+            let (left, width) = run_extent(run.glyphs);
+            let shift = match wrap_width {
+                Some(box_width) if align_right && rtl => (box_width - width).max(0.0),
+                _ => 0.0,
+            };
             for glyph in run.glyphs {
                 if glyph.start >= byte_start && glyph.start < byte_end {
-                    min_x = min_x.min(glyph.x);
-                    max_x = max_x.max(glyph.x + glyph.w);
+                    min_x = min_x.min(glyph.x - left + shift);
+                    max_x = max_x.max(glyph.x + glyph.w - left + shift);
                     line_y = run.line_top;
-                    if align_right && rtl {
-                        if let Some(w) = wrap_width {
-                            shift = (w - line_width).max(0.0);
-                        }
-                    }
                 }
             }
         }
@@ -366,11 +312,22 @@ impl TextSys {
             return None;
         }
         Some(Rect::new(
-            min_x + shift,
+            min_x,
             line_y,
             (max_x - min_x).max(1.0),
             size * line_factor,
         ))
+    }
+}
+
+/// Leftmost position and total width of the glyphs on one laid-out line.
+fn run_extent(glyphs: &[LayoutGlyph]) -> (f32, f32) {
+    let left = glyphs.iter().map(|g| g.x).fold(f32::MAX, f32::min);
+    let right = glyphs.iter().map(|g| g.x + g.w).fold(f32::MIN, f32::max);
+    if left > right {
+        (0.0, 0.0)
+    } else {
+        (left, right - left)
     }
 }
 
@@ -500,13 +457,14 @@ fn solid_paint(color: (u8, u8, u8)) -> Paint<'static> {
 }
 
 fn card_gradient_paint(rect: Rect) -> Paint<'static> {
-    let mut paint = Paint::default();
-    paint.anti_alias = true;
-    paint.shader = LinearGradient::new(
+    let shader = LinearGradient::new(
         Point::from_xy(rect.x, rect.y),
         Point::from_xy(rect.x, rect.bottom()),
         vec![
-            GradientStop::new(0.0, Color::from_rgba8(GRADIENT_TOP.0, GRADIENT_TOP.1, GRADIENT_TOP.2, 255)),
+            GradientStop::new(
+                0.0,
+                Color::from_rgba8(GRADIENT_TOP.0, GRADIENT_TOP.1, GRADIENT_TOP.2, 255),
+            ),
             GradientStop::new(
                 1.0,
                 Color::from_rgba8(GRADIENT_BOTTOM.0, GRADIENT_BOTTOM.1, GRADIENT_BOTTOM.2, 255),
@@ -515,13 +473,24 @@ fn card_gradient_paint(rect: Rect) -> Paint<'static> {
         SpreadMode::Pad,
         Transform::identity(),
     )
-    .unwrap_or_else(|| Shader::SolidColor(Color::from_rgba8(GRADIENT_BOTTOM.0, GRADIENT_BOTTOM.1, GRADIENT_BOTTOM.2, 255)));
-    paint
+    .unwrap_or_else(|| {
+        Shader::SolidColor(Color::from_rgba8(
+            GRADIENT_BOTTOM.0,
+            GRADIENT_BOTTOM.1,
+            GRADIENT_BOTTOM.2,
+            255,
+        ))
+    });
+    Paint {
+        anti_alias: true,
+        shader,
+        ..Default::default()
+    }
 }
 
 fn rounded_rect_path(rect: Rect, radius: f32) -> Option<Path> {
     let r = radius.min(rect.w / 2.0).min(rect.h / 2.0).max(0.0);
-    let k = 0.5522847498 * r;
+    let k = 0.552_284_8 * r;
     let (x0, y0) = (rect.x, rect.y);
     let (x1, y1) = (rect.right(), rect.bottom());
     let mut b = PathBuilder::new();
@@ -557,7 +526,11 @@ fn fill_rect(pixmap: &mut Pixmap, rect: Rect, paint: &Paint) {
 }
 
 fn hline(pixmap: &mut Pixmap, x1: f32, x2: f32, y: f32, color: (u8, u8, u8)) {
-    fill_rect(pixmap, Rect::new(x1, y, (x2 - x1).max(0.0), 1.0), &solid_paint(color));
+    fill_rect(
+        pixmap,
+        Rect::new(x1, y, (x2 - x1).max(0.0), 1.0),
+        &solid_paint(color),
+    );
 }
 
 fn line(pixmap: &mut Pixmap, p1: (f32, f32), p2: (f32, f32), paint: &Paint, width: f32) {
@@ -661,12 +634,7 @@ pub fn render_popover(
 
     // The header box is exactly as tall as the weekday line.
     if !content.weekday.is_empty() {
-        let m = ts.measure(
-            &content.weekday,
-            weekday_size,
-            NATURAL_LINE_FACTOR,
-            None,
-        );
+        let m = ts.measure(&content.weekday, weekday_size, NATURAL_LINE_FACTOR, None);
         if m.height > 0.0 {
             header_height = m.height.ceil();
         }
@@ -767,15 +735,9 @@ pub fn render_popover(
     let maximum_x = (monitor.right() - width as f32 - 2.0).max(minimum_x);
     let target_x = (clock_center - width as f32 / 2.0).clamp(minimum_x, maximum_x);
     let (body_top, target_y) = if above {
-        (
-            margin,
-            above_target_y.max(monitor.y + 2.0),
-        )
+        (margin, above_target_y.max(monitor.y + 2.0))
     } else {
-        (
-            margin + arrow_height,
-            clock.bottom() + gap - margin,
-        )
+        (margin + arrow_height, clock.bottom() + gap - margin)
     };
     let left_arrow_limit = body_left + radius + arrow_width / 2.0;
     let right_arrow_limit = body_left + body_width - radius - arrow_width / 2.0;
@@ -819,8 +781,20 @@ pub fn render_popover(
             fill_path(pixmap, &path, &solid_paint(arrow_color));
         }
         let border = solid_paint(BORDER);
-        line(pixmap, (arrow_center - arrow_width / 2.0, base_y), (arrow_center, tip_y), &border, 1.0);
-        line(pixmap, (arrow_center + arrow_width / 2.0, base_y), (arrow_center, tip_y), &border, 1.0);
+        line(
+            pixmap,
+            (arrow_center - arrow_width / 2.0, base_y),
+            (arrow_center, tip_y),
+            &border,
+            1.0,
+        );
+        line(
+            pixmap,
+            (arrow_center + arrow_width / 2.0, base_y),
+            (arrow_center, tip_y),
+            &border,
+            1.0,
+        );
     }
 
     let right = body_left + body_width - padding;
@@ -842,10 +816,8 @@ pub fn render_popover(
     let content_left = left + day_column_width;
     let date_column_width = 90.0 * s;
     let column_gap = 8.0 * s;
-    let month_column_width = (body_width - padding * 2.0 - day_column_width
-        - date_column_width
-        - column_gap)
-        .max(1.0);
+    let month_column_width =
+        (body_width - padding * 2.0 - day_column_width - date_column_width - column_gap).max(1.0);
     let date_left = right - date_column_width;
     let month_right = date_left - column_gap;
     let _month_left = month_right - month_column_width;
@@ -857,15 +829,22 @@ pub fn render_popover(
     let weekday_width = if content.weekday.is_empty() {
         0.0
     } else {
-        ts.measure(&content.weekday, weekday_size, NATURAL_LINE_FACTOR, None).width
+        ts.measure(&content.weekday, weekday_size, NATURAL_LINE_FACTOR, None)
+            .width
     };
     let date_widths: Vec<f32> = rows
         .iter()
-        .map(|r| ts.measure(&r.date, date_size, NATURAL_LINE_FACTOR, None).width)
+        .map(|r| {
+            ts.measure(&r.date, date_size, NATURAL_LINE_FACTOR, None)
+                .width
+        })
         .collect();
     let month_widths: Vec<f32> = rows
         .iter()
-        .map(|r| ts.measure(&r.month, month_size, NATURAL_LINE_FACTOR, None).width)
+        .map(|r| {
+            ts.measure(&r.month, month_size, NATURAL_LINE_FACTOR, None)
+                .width
+        })
         .collect();
 
     if !content.weekday.is_empty() {
@@ -955,9 +934,12 @@ pub fn render_popover(
     text_left_edge = text_left_edge.max(content_left);
     let day_band_width = day_text_width.max(text_left_edge - day_column_gap - left);
     {
-        let color = if content.holiday { HOLIDAY_RED } else { DAY_NUMBER };
-        let day_top =
-            block_top + ((row_top - block_top - day_text_height) * 0.5).max(0.0);
+        let color = if content.holiday {
+            HOLIDAY_RED
+        } else {
+            DAY_NUMBER
+        };
+        let day_top = block_top + ((row_top - block_top - day_text_height) * 0.5).max(0.0);
         let day_x = left + (day_band_width - day_text_width) / 2.0;
         ts.draw_block(
             pixmap,
@@ -1030,7 +1012,11 @@ pub fn render_popover(
         ABOUT_ROW_TEXT,
         about_size,
         NATURAL_LINE_FACTOR,
-        if hovered_about { HOLIDAY_RED } else { LINK_BROWN },
+        if hovered_about {
+            HOLIDAY_RED
+        } else {
+            LINK_BROWN
+        },
         (right - about_w, row_top),
         None,
         true,
@@ -1114,8 +1100,8 @@ pub fn render_about(
     let heart_h = measure(ts, HEART_LINE, footer_size, Some(content_width));
     let author_h = measure(ts, AUTHOR_LINE, footer_size, Some(content_width));
 
-    let card_height = card_pad * 2.0 + support_title_h + 3.0 * s + support_body_h + 9.0 * s
-        + chip_height;
+    let card_height =
+        card_pad * 2.0 + support_title_h + 3.0 * s + support_body_h + 9.0 * s + chip_height;
 
     let mut content_height = title_h + 4.0 * s + subtitle_h;
     content_height += 16.0 * s + 1.0 + 16.0 * s;
@@ -1159,26 +1145,100 @@ pub fn render_about(
     let right = body_left + body_width - padding;
     let mut y = body_top + vertical_padding;
 
-    ts.draw_block(pixmap, ABOUT_TITLE, title_size, NATURAL_LINE_FACTOR, TEXT, (left, y), Some(content_width), true);
+    ts.draw_block(
+        pixmap,
+        ABOUT_TITLE,
+        title_size,
+        NATURAL_LINE_FACTOR,
+        TEXT,
+        (left, y),
+        Some(content_width),
+        true,
+    );
     y += title_h + 4.0 * s;
-    ts.draw_block(pixmap, ABOUT_SUBTITLE, subtitle_size, NATURAL_LINE_FACTOR, MUTED, (left, y), Some(content_width), true);
+    ts.draw_block(
+        pixmap,
+        ABOUT_SUBTITLE,
+        subtitle_size,
+        NATURAL_LINE_FACTOR,
+        MUTED,
+        (left, y),
+        Some(content_width),
+        true,
+    );
     y += subtitle_h + 16.0 * s;
     hline(pixmap, left, right, y, SEPARATOR);
     y += 1.0 + 16.0 * s;
 
-    ts.draw_block(pixmap, THANKS_HEADING, heading_size, NATURAL_LINE_FACTOR, TEXT, (left, y), Some(content_width), true);
+    ts.draw_block(
+        pixmap,
+        THANKS_HEADING,
+        heading_size,
+        NATURAL_LINE_FACTOR,
+        TEXT,
+        (left, y),
+        Some(content_width),
+        true,
+    );
     y += thanks_heading_h + 4.0 * s;
-    ts.draw_block(pixmap, THANKS_FONT, body_size, NATURAL_LINE_FACTOR, MUTED, (left, y), Some(content_width), true);
+    ts.draw_block(
+        pixmap,
+        THANKS_FONT,
+        body_size,
+        NATURAL_LINE_FACTOR,
+        MUTED,
+        (left, y),
+        Some(content_width),
+        true,
+    );
     y += thanks_font_h + 4.0 * s;
 
     // The "time.ir" word inside the thanks line is its own link.
-    let timeir_color = if hovered == AboutTarget::TimeIr { HOLIDAY_RED } else { LINK_BROWN };
-    if let Some(rel) = ts.text_range_rect(THANKS_CALENDAR, TIMEIR_LABEL, body_size, NATURAL_LINE_FACTOR, Some(content_width), true) {
-        card.timeir_rect = Rect::new(left + rel.x, y + rel.y, rel.w, rel.h);
-        ts.draw_block(pixmap, THANKS_CALENDAR, body_size, NATURAL_LINE_FACTOR, MUTED, (left, y), Some(content_width), true);
-        ts.draw_block(pixmap, TIMEIR_LABEL, body_size, NATURAL_LINE_FACTOR, timeir_color, (left + rel.x, y + rel.y), None, false);
+    let timeir_color = if hovered == AboutTarget::TimeIr {
+        HOLIDAY_RED
     } else {
-        ts.draw_block(pixmap, THANKS_CALENDAR, body_size, NATURAL_LINE_FACTOR, MUTED, (left, y), Some(content_width), true);
+        LINK_BROWN
+    };
+    if let Some(rel) = ts.text_range_rect(
+        THANKS_CALENDAR,
+        TIMEIR_LABEL,
+        body_size,
+        NATURAL_LINE_FACTOR,
+        Some(content_width),
+        true,
+    ) {
+        card.timeir_rect = Rect::new(left + rel.x, y + rel.y, rel.w, rel.h);
+        ts.draw_block(
+            pixmap,
+            THANKS_CALENDAR,
+            body_size,
+            NATURAL_LINE_FACTOR,
+            MUTED,
+            (left, y),
+            Some(content_width),
+            true,
+        );
+        ts.draw_block(
+            pixmap,
+            TIMEIR_LABEL,
+            body_size,
+            NATURAL_LINE_FACTOR,
+            timeir_color,
+            (left + rel.x, y + rel.y),
+            None,
+            false,
+        );
+    } else {
+        ts.draw_block(
+            pixmap,
+            THANKS_CALENDAR,
+            body_size,
+            NATURAL_LINE_FACTOR,
+            MUTED,
+            (left, y),
+            Some(content_width),
+            true,
+        );
     }
     y += thanks_calendar_h + 16.0 * s;
     hline(pixmap, left, right, y, SEPARATOR);
@@ -1191,9 +1251,27 @@ pub fn render_about(
         stroke_path(pixmap, &path, &solid_paint(CHIP_BORDER), 1.0);
     }
     let mut card_y = y + card_pad;
-    ts.draw_block(pixmap, SUPPORT_TITLE, heading_size, NATURAL_LINE_FACTOR, TEXT, (left + card_pad, card_y), Some(inner_width), true);
+    ts.draw_block(
+        pixmap,
+        SUPPORT_TITLE,
+        heading_size,
+        NATURAL_LINE_FACTOR,
+        TEXT,
+        (left + card_pad, card_y),
+        Some(inner_width),
+        true,
+    );
     card_y += support_title_h + 3.0 * s;
-    ts.draw_block(pixmap, SUPPORT_BODY, body_size, NATURAL_LINE_FACTOR, MUTED, (left + card_pad, card_y), Some(inner_width), true);
+    ts.draw_block(
+        pixmap,
+        SUPPORT_BODY,
+        body_size,
+        NATURAL_LINE_FACTOR,
+        MUTED,
+        (left + card_pad, card_y),
+        Some(inner_width),
+        true,
+    );
     card_y += support_body_h + 9.0 * s;
 
     let chip_left = left + card_pad;
@@ -1213,7 +1291,6 @@ pub fn render_about(
     card.copy_rect = Rect::new(copy_left, copy_top, copy_size, copy_size);
 
     let number_left = chip_left + 12.0 * s;
-    let number_right = copy_left - 10.0 * s;
     let number_m = ts.measure(CARD_DISPLAY, card_size, NATURAL_LINE_FACTOR, None);
     ts.draw_block(
         pixmap,
@@ -1230,10 +1307,26 @@ pub fn render_about(
     if copied {
         let check = 4.5 * s;
         let paint = solid_paint(CHECK_GREEN);
-        line(pixmap, (copy_center.0 - check, copy_center.1), (copy_center.0 - check * 0.2, copy_center.1 + check * 0.8), &paint, 2.0 * s);
-        line(pixmap, (copy_center.0 - check * 0.2, copy_center.1 + check * 0.8), (copy_center.0 + check, copy_center.1 - check * 0.7), &paint, 2.0 * s);
+        line(
+            pixmap,
+            (copy_center.0 - check, copy_center.1),
+            (copy_center.0 - check * 0.2, copy_center.1 + check * 0.8),
+            &paint,
+            2.0 * s,
+        );
+        line(
+            pixmap,
+            (copy_center.0 - check * 0.2, copy_center.1 + check * 0.8),
+            (copy_center.0 + check, copy_center.1 - check * 0.7),
+            &paint,
+            2.0 * s,
+        );
     } else {
-        let icon_color = if hovered == AboutTarget::Copy { HOLIDAY_RED } else { MUTED };
+        let icon_color = if hovered == AboutTarget::Copy {
+            HOLIDAY_RED
+        } else {
+            MUTED
+        };
         let icon = 5.0 * s;
         let back = Rect::new(
             copy_center.0 - icon,
@@ -1263,9 +1356,19 @@ pub fn render_about(
     let heart_m = ts.measure(HEART_LINE, footer_size, NATURAL_LINE_FACTOR, None);
     let heart_size = 11.0 * s;
     let heart_line_x = left + (content_width - heart_m.width) / 2.0;
-    ts.draw_block(pixmap, HEART_LINE, footer_size, NATURAL_LINE_FACTOR, MUTED, (heart_line_x, y), None, false);
+    ts.draw_block(
+        pixmap,
+        HEART_LINE,
+        footer_size,
+        NATURAL_LINE_FACTOR,
+        MUTED,
+        (heart_line_x, y),
+        None,
+        false,
+    );
     if heart_m.width > 0.0 {
-        let heart_cx = (left + right) / 2.0 - heart_m.width / 2.0 - 5.0 * s - heart_size + heart_size / 2.0;
+        let heart_cx =
+            (left + right) / 2.0 - heart_m.width / 2.0 - 5.0 * s - heart_size + heart_size / 2.0;
         let heart_cy = y + heart_h / 2.0;
         let paint = solid_paint(HOLIDAY_RED);
         if let Some(path) = heart_path(heart_cx, heart_cy, heart_size) {
@@ -1273,26 +1376,40 @@ pub fn render_about(
         }
         let half = heart_size * 0.5;
         let lobe = half * 0.53;
-        disc(pixmap, (heart_cx - half * 0.47, heart_cy - half * 0.38), lobe, &paint);
-        disc(pixmap, (heart_cx + half * 0.47, heart_cy - half * 0.38), lobe, &paint);
+        disc(
+            pixmap,
+            (heart_cx - half * 0.47, heart_cy - half * 0.38),
+            lobe,
+            &paint,
+        );
+        disc(
+            pixmap,
+            (heart_cx + half * 0.47, heart_cy - half * 0.38),
+            lobe,
+            &paint,
+        );
     }
     y += heart_h + 2.0 * s;
 
     // The author line is centred, with the author's name as a link.
-    let author_color = if hovered == AboutTarget::Author { HOLIDAY_RED } else { LINK_BROWN };
-    if let Some(rel) = ts.text_range_rect(AUTHOR_LINE, AUTHOR_LINE, footer_size, NATURAL_LINE_FACTOR, None, false) {
-        // The whole line is the name; centre it, watering the rect follows.
-        let line_w = ts.measure(AUTHOR_LINE, footer_size, NATURAL_LINE_FACTOR, None).width;
-        let lx = left + (content_width - line_w) / 2.0;
-        card.author_rect = Rect::new(lx + rel.x - rel.x, y + rel.y, rel.w.max(line_w), rel.h);
-        // rel.x is measured in a right-aligned wrap layout; drawing the
-        // (single-line) text centred needs care only if line < width, and
-        // here needle == whole text so the glyphs span the line box. Draw
-        // muted first by drawing the link colour over the whole line.
-        ts.draw_block(pixmap, AUTHOR_LINE, footer_size, NATURAL_LINE_FACTOR, author_color, (lx, y), None, false);
+    let author_color = if hovered == AboutTarget::Author {
+        HOLIDAY_RED
     } else {
-        ts.draw_block(pixmap, AUTHOR_LINE, footer_size, NATURAL_LINE_FACTOR, MUTED, (left, y), Some(content_width), true);
-    }
+        LINK_BROWN
+    };
+    let author = ts.measure(AUTHOR_LINE, footer_size, NATURAL_LINE_FACTOR, None);
+    let author_x = left + (content_width - author.width) / 2.0;
+    card.author_rect = Rect::new(author_x, y, author.width, author.height);
+    ts.draw_block(
+        pixmap,
+        AUTHOR_LINE,
+        footer_size,
+        NATURAL_LINE_FACTOR,
+        author_color,
+        (author_x, y),
+        None,
+        false,
+    );
 
     card
 }
@@ -1300,8 +1417,8 @@ pub fn render_about(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::content::make_local_popover_content_for;
     use crate::calendar::Date;
+    use crate::content::make_local_popover_content_for;
 
     #[test]
     fn popover_renders_with_transparent_corners() {
@@ -1330,6 +1447,55 @@ mod tests {
         assert!(card.window_size.0 > 300);
         assert!(card.window_size.1 > 200);
         assert!(card.copy_rect.w > 0.0);
+    }
+
+    /// Bounding box of every painted pixel, as (min_x, max_x, count).
+    fn ink(pixmap: &Pixmap) -> (u32, u32, usize) {
+        let width = pixmap.width();
+        pixmap
+            .pixels()
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.alpha() > 0)
+            .fold((u32::MAX, 0, 0), |(lo, hi, n), (i, _)| {
+                let x = i as u32 % width;
+                (lo.min(x), hi.max(x), n + 1)
+            })
+    }
+
+    #[test]
+    fn persian_text_is_painted_where_requested() {
+        let mut ts = TextSys::new();
+        for wrap in [None, Some(200.0)] {
+            let mut pixmap = Pixmap::new(300, 120).unwrap();
+            let m = ts.draw_block(
+                &mut pixmap,
+                "امروز تعطیل است",
+                16.0,
+                NATURAL_LINE_FACTOR,
+                TEXT,
+                (50.0, 10.0),
+                wrap,
+                true,
+            );
+            let (min_x, max_x, count) = ink(&pixmap);
+            assert!(count > 100, "nothing painted for wrap={wrap:?}");
+            let right = wrap.map_or(50.0 + m.width, |w| 50.0 + w);
+            assert!(min_x >= 48, "starts left of its box: {min_x}");
+            assert!(
+                max_x as f32 <= right + 2.0,
+                "ends right of its box: {max_x}"
+            );
+        }
+    }
+
+    #[test]
+    fn inline_link_rect_stays_inside_its_box() {
+        let mut ts = TextSys::new();
+        let rect = ts
+            .text_range_rect(THANKS_CALENDAR, "time.ir", 12.0, 1.6, Some(300.0), true)
+            .expect("link found");
+        assert!(rect.x >= 0.0 && rect.right() <= 301.0, "{rect:?}");
     }
 
     #[test]

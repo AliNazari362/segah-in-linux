@@ -20,26 +20,32 @@ use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::keyboard::{KeyCode, PhysicalKey};
+use winit::platform::x11::WindowAttributesExtX11;
 use winit::window::{CursorIcon, Window, WindowId, WindowLevel};
 
 use tiny_skia::{Pixmap, PremultipliedColorU8};
 
+use crate::calendar::Date;
 use crate::content::{make_popover_content, PopoverContent};
 use crate::hover::{HoverSource, Placement};
 use crate::motion::{CardMotion, Phase};
 use crate::platform;
+use crate::present::Presenter;
 use crate::render::{
-    render_about, render_popover, AboutTarget, Rect, RenderedCard, TextSys, AUTHOR_URL, CARD_NUMBER,
-    TIMEIR_URL,
+    render_about, render_popover, AboutTarget, Rect, RenderedCard, TextSys, AUTHOR_URL,
+    CARD_NUMBER, TIMEIR_URL,
 };
 use crate::service::{CalendarService, CalendarSnapshot};
 use crate::tray::TrayMsg;
-use crate::calendar::Date;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 const HOVER_DELAY: Duration = Duration::from_millis(500);
 const DATA_WAIT: Duration = Duration::from_millis(1200);
-const FRAME_INTERVAL: Duration = Duration::from_millis(16);
+/// Wake-up interval while a card is open or a download is running, so that
+/// new data reaches the screen without any input event.
+const ACTIVE_INTERVAL: Duration = Duration::from_millis(250);
+/// Wake-up interval when idle, to notice a new day.
+const IDLE_INTERVAL: Duration = Duration::from_secs(60);
 const COPY_FEEDBACK: Duration = Duration::from_millis(1600);
 
 #[derive(Debug, Clone)]
@@ -63,16 +69,13 @@ pub struct App {
     pending_about: bool,
 
     window: Option<Arc<Window>>,
-    surface: Option<softbuffer::Surface<Arc<Window>, Arc<Window>>>,
+    presenter: Option<Presenter>,
     proxy: EventLoopProxy<UserEvent>,
-    surface_size: (u32, u32),
-    // Kept only to drop the connection politely at exit; used to set the
-    // X11 "do not focus" hint on the popover window.
-    x11_conn: Option<x11rb::rust_connection::RustConnection>,
 
     text: Option<TextSys>,
     calendar: CalendarService,
     hover: Option<HoverSource>,
+    tray: Option<crate::tray::TrayHandle>,
 
     mode: Mode,
     motion: CardMotion,
@@ -87,6 +90,13 @@ pub struct App {
     placement: Option<Placement>,
     last_popover_anchor: Option<(Rect, Rect)>,
     last_about_anchor: Option<(Rect, Rect)>,
+
+    /// Whether the open card has held keyboard focus. Mutter reports a focus
+    /// loss while mapping a window, which must not count as a dismissal.
+    focused: bool,
+    /// The popover was opened by command or tray rather than by hovering, so
+    /// the pointer being elsewhere must not close it.
+    pinned: bool,
 
     hovering: bool,
     hover_since: Option<Instant>,
@@ -119,12 +129,11 @@ impl App {
             reveal_on_start,
             pending_about,
             window: None,
-            surface: None,
-            surface_size: (0, 0),
-            x11_conn: None,
+            presenter: None,
             text: None,
             calendar: CalendarService::new(),
             hover: None,
+            tray: None,
             mode: Mode::Hidden,
             motion: CardMotion::default(),
             rendered: None,
@@ -136,6 +145,8 @@ impl App {
             placement: None,
             last_popover_anchor: None,
             last_about_anchor: None,
+            focused: false,
+            pinned: false,
             hovering: false,
             hover_since: None,
             click_suppressed: false,
@@ -171,21 +182,6 @@ impl App {
         ))
     }
 
-    fn parse_clock_env(&self) -> Option<Rect> {
-        let spec = std::env::var("SEGAH_CLOCK").ok()?;
-        let parts: Vec<i32> = spec.split(',').filter_map(|p| p.trim().parse().ok()).collect();
-        if parts.len() == 4 && parts[2] > 0 && parts[3] > 0 {
-            Some(Rect::new(
-                parts[0] as f32,
-                parts[1] as f32,
-                parts[2] as f32,
-                parts[3] as f32,
-            ))
-        } else {
-            None
-        }
-    }
-
     /// The anchor used when there is no X11 panel to learn from (Wayland):
     /// the top-centre of the primary monitor on GNOME (where its clock
     /// lives), the bottom-right corner elsewhere — the Windows position.
@@ -194,7 +190,7 @@ impl App {
         let monitor = self
             .primary_monitor_rect()
             .unwrap_or(Rect::new(0.0, 0.0, 1280.0, 720.0));
-        if let Some(clock) = self.parse_clock_env() {
+        if let Some(clock) = crate::hover::clock_override() {
             return (clock, monitor);
         }
         let desktop = platform::current_desktop();
@@ -224,56 +220,24 @@ impl App {
         self.default_anchor()
     }
 
-    fn set_x11_focus_hint(&self, take_focus: bool) {
-        let (Some(conn), Some(window)) = (&self.x11_conn, &self.window) else {
-            return;
-        };
-        use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-        use x11rb::connection::Connection as _;
-        use x11rb::protocol::xproto::{ConnectionExt as _, PropMode};
-        let Ok(handle) = window.window_handle() else {
-            return;
-        };
-        let xcb_window = match handle.as_raw() {
-            RawWindowHandle::Xcb(xcb) => xcb.window.get(),
-            _ => return,
-        };
-        let Ok(cookie) = conn.intern_atom(false, b"WM_HINTS") else {
-            return;
-        };
-        let Ok(reply) = cookie.reply() else { return };
-        let atom = reply.atom;
-        // WM_HINTS: flags(InputHint=1), input, then 7 unused longs.
-        let mut data = [0u8; 36];
-        data[0..4].copy_from_slice(&1u32.to_le_bytes());
-        data[4..8].copy_from_slice(&(if take_focus { 1u32 } else { 0u32 }).to_le_bytes());
-        let _ = conn.change_property(
-            PropMode::REPLACE,
-            xcb_window,
-            atom,
-            atom,
-            32,
-            (data.len() / 4) as u32,
-            &data,
-        );
+    fn set_accepts_focus(&self, accepts: bool) {
+        if let Some(presenter) = &self.presenter {
+            presenter.set_accepts_focus(accepts);
+        }
     }
 
     fn apply_card(&mut self, card: RenderedCard) {
         let (w, h) = card.window_size;
         let (x, y) = card.window_pos;
         self.rendered = Some(card);
-        if let (Some(surface), Some(window)) = (&mut self.surface, &self.window) {
-            if self.surface_size != (w, h) {
-                let _ = surface.resize(
-                    std::num::NonZeroU32::new(w).unwrap_or(std::num::NonZeroU32::new(1).unwrap()),
-                    std::num::NonZeroU32::new(h).unwrap_or(std::num::NonZeroU32::new(1).unwrap()),
-                );
-                self.surface_size = (w, h);
-            }
+        if let Some(window) = &self.window {
             let _ = window.request_inner_size(PhysicalSize::new(w, h));
             window.set_outer_position(PhysicalPosition::new(x, y));
             if window.is_visible() != Some(true) {
                 window.set_visible(true);
+                // Some window managers place a window themselves when it is
+                // first mapped, so ask again.
+                window.set_outer_position(PhysicalPosition::new(x, y));
             }
         }
     }
@@ -281,33 +245,14 @@ impl App {
     fn present(&mut self) {
         let alpha = self.motion.alpha();
         let dy = self.motion.offset().round() as i32;
-        let (Some(surface), Some(rendered)) = (&mut self.surface, &self.rendered) else {
+        let (Some(presenter), Some(rendered)) = (&self.presenter, &self.rendered) else {
             return;
         };
-        let (w, h) = rendered.window_size;
-        if self.surface_size != (w, h) {
-            let _ = surface.resize(
-                std::num::NonZeroU32::new(w).unwrap_or(std::num::NonZeroU32::new(1).unwrap()),
-                std::num::NonZeroU32::new(h).unwrap_or(std::num::NonZeroU32::new(1).unwrap()),
-            );
-            self.surface_size = (w, h);
-        }
-        let frame: Pixmap = if alpha >= 0.999 && dy == 0 {
-            rendered.pixmap.clone()
+        if alpha >= 0.999 && dy == 0 {
+            presenter.present(&rendered.pixmap);
         } else {
-            composite(&rendered.pixmap, alpha, dy)
-        };
-        let Ok(mut buffer) = surface.buffer_mut() else {
-            return;
-        };
-        let pixels = frame.pixels();
-        if buffer.len() != pixels.len() {
-            return;
+            presenter.present(&composite(&rendered.pixmap, alpha, dy));
         }
-        for (dst, src) in buffer.iter_mut().zip(pixels.iter()) {
-            *dst = ((src.alpha() as u32) << 24) | ((src.red() as u32) << 16) | ((src.green() as u32) << 8) | src.blue() as u32;
-        }
-        let _ = buffer.present();
     }
 
     fn request_redraw(&self) {
@@ -349,7 +294,7 @@ impl App {
         self.mode = Mode::Popover;
         self.shown_content = Some(self.content.clone());
         self.apply_card(rendered);
-        self.set_x11_focus_hint(false);
+        self.set_accepts_focus(self.hover.is_none());
         if animate {
             let slide = (6.0 * self.scale()).round().max(4.0);
             self.motion.begin_show(
@@ -367,9 +312,10 @@ impl App {
         let Some((clock, monitor)) = self.last_popover_anchor else {
             return;
         };
-        if self.hover_link.is_some_and(|i| {
-            self.rendered.as_ref().is_none_or(|r| i >= r.links.len())
-        }) {
+        if self
+            .hover_link
+            .is_some_and(|i| self.rendered.as_ref().is_none_or(|r| i >= r.links.len()))
+        {
             self.hover_link = None;
         }
         let scale = self.scale();
@@ -391,6 +337,7 @@ impl App {
     }
 
     fn hide_popover_animated(&mut self) {
+        self.pinned = false;
         if self.mode != Mode::Popover || !self.motion.is_visible() {
             return;
         }
@@ -410,6 +357,8 @@ impl App {
 
     fn hide_all_now(&mut self) {
         self.motion.hide_now();
+        self.focused = false;
+        self.pinned = false;
         self.mode = Mode::Hidden;
         self.hover_link = None;
         self.hover_about = false;
@@ -440,12 +389,11 @@ impl App {
         self.hover_target = AboutTarget::None;
         self.rerender_about();
         self.mode = Mode::About;
-        self.set_x11_focus_hint(true);
+        self.set_accepts_focus(true);
         if let Some(window) = &self.window {
             window.focus_window();
         }
-        self.motion
-            .begin_show(8.0, 1.0, Duration::from_millis(170));
+        self.motion.begin_show(8.0, 1.0, Duration::from_millis(170));
         self.request_redraw();
     }
 
@@ -456,14 +404,7 @@ impl App {
         let scale = self.scale();
         let rendered = {
             let Some(ts) = &mut self.text else { return };
-            render_about(
-                ts,
-                clock,
-                monitor,
-                scale,
-                self.hover_target,
-                self.copied,
-            )
+            render_about(ts, clock, monitor, scale, self.hover_target, self.copied)
         };
         self.apply_card(rendered);
     }
@@ -484,12 +425,19 @@ impl App {
         self.refresh_content();
         let (clock, monitor) = self.preferred_anchor();
         self.hovering = true;
+        self.pinned = true;
         self.show_popover(clock, monitor, true);
+    }
+
+    /// True while the popover is up and not already on its way out.
+    fn popover_is_open(&self) -> bool {
+        self.mode == Mode::Popover && self.motion.phase() != Phase::Hiding
     }
 
     fn toggle_popover(&mut self) {
         match self.mode {
-            Mode::Popover => self.hide_popover_animated(),
+            Mode::Popover if self.popover_is_open() => self.hide_popover_animated(),
+            Mode::Popover => self.show_popover_at_preferred(),
             Mode::About => self.hide_all_now(),
             Mode::Hidden => self.show_popover_at_preferred(),
         }
@@ -498,7 +446,7 @@ impl App {
     fn handle_tray(&mut self, msg: TrayMsg, target: &ActiveEventLoop) {
         match msg {
             TrayMsg::Activate(x, y) => {
-                if self.mode != Mode::Hidden {
+                if self.popover_is_open() || self.mode == Mode::About {
                     self.hide_all_now();
                     self.hovering = false;
                     self.hover_since = None;
@@ -509,9 +457,11 @@ impl App {
                     // Anchor the arrow at the click point, like a clock there.
                     self.refresh_content();
                     let s = self.scale();
-                    let clock = Rect::new(x as f32 - 45.0 * s, y as f32 - 18.0 * s, 90.0 * s, 36.0 * s);
+                    let clock =
+                        Rect::new(x as f32 - 45.0 * s, y as f32 - 18.0 * s, 90.0 * s, 36.0 * s);
                     let monitor = self.monitor_containing(x as f32, y as f32);
                     self.hovering = true;
+                    self.pinned = true;
                     self.show_popover(clock, monitor, true);
                 }
             }
@@ -522,6 +472,10 @@ impl App {
                 platform::set_autostart(enabled);
                 self.autostart_flag
                     .store(platform::autostart_enabled(), Ordering::SeqCst);
+                if let Some(tray) = &self.tray {
+                    // Redraws the menu so the checkmark follows.
+                    tray.update(|_| {});
+                }
             }
             TrayMsg::Exit => self.begin_shutdown(target),
         }
@@ -547,7 +501,7 @@ impl App {
                 if self.mode == Mode::About {
                     self.hide_all_now();
                 }
-                if self.mode != Mode::Popover {
+                if !self.popover_is_open() {
                     self.show_popover_at_preferred();
                 }
             }
@@ -585,7 +539,7 @@ impl App {
             .hover
             .as_ref()
             .map(|h| h.placements().to_vec())
-        .unwrap_or_default();
+            .unwrap_or_default();
         if placements.is_empty() {
             return;
         }
@@ -667,6 +621,14 @@ impl App {
             }
         }
 
+        // Hovering the clock hands a pinned card back to the hover rules.
+        if self.pinned {
+            if !over_clock {
+                return;
+            }
+            self.pinned = false;
+        }
+
         let scale = self.scale();
         let proximity = (34.0 * scale).round().max(10.0);
         let over_popover = self.mode == Mode::Popover
@@ -734,7 +696,9 @@ impl App {
         let (x, y) = (pos.0 as f32, pos.1 as f32);
         match self.mode {
             Mode::Popover => {
-                let Some(rendered) = &self.rendered else { return };
+                let Some(rendered) = &self.rendered else {
+                    return;
+                };
                 let mut link = None;
                 for (i, l) in rendered.links.iter().enumerate() {
                     if l.rect.contains(x, y) {
@@ -742,16 +706,14 @@ impl App {
                         break;
                     }
                 }
-                let about = rendered
-                    .about_rect
-                    .is_some_and(|r| r.contains(x, y));
+                let about = rendered.about_rect.is_some_and(|r| r.contains(x, y));
                 if link != self.hover_link || about != self.hover_about {
                     self.hover_link = link;
                     self.hover_about = about;
                     self.update_popover();
                 }
                 if let Some(window) = &self.window {
-                    window.set_cursor_icon(if link.is_some() || about {
+                    window.set_cursor(if link.is_some() || about {
                         CursorIcon::Pointer
                     } else {
                         CursorIcon::Default
@@ -759,7 +721,9 @@ impl App {
                 }
             }
             Mode::About => {
-                let Some(rendered) = &self.rendered else { return };
+                let Some(rendered) = &self.rendered else {
+                    return;
+                };
                 let target = if rendered.copy_rect.contains(x, y) {
                     AboutTarget::Copy
                 } else if rendered.timeir_rect.contains(x, y) && rendered.timeir_rect.w > 0.0 {
@@ -775,7 +739,7 @@ impl App {
                     self.request_redraw();
                 }
                 if let Some(window) = &self.window {
-                    window.set_cursor_icon(if target != AboutTarget::None {
+                    window.set_cursor(if target != AboutTarget::None {
                         CursorIcon::Pointer
                     } else {
                         CursorIcon::Default
@@ -790,7 +754,9 @@ impl App {
         let (x, y) = (pos.0 as f32, pos.1 as f32);
         match self.mode {
             Mode::Popover => {
-                let Some(rendered) = &self.rendered else { return };
+                let Some(rendered) = &self.rendered else {
+                    return;
+                };
                 if rendered.about_rect.is_some_and(|r| r.contains(x, y)) {
                     self.show_about();
                     return;
@@ -808,7 +774,9 @@ impl App {
                 }
             }
             Mode::About => {
-                let Some(rendered) = &self.rendered else { return };
+                let Some(rendered) = &self.rendered else {
+                    return;
+                };
                 if rendered.copy_rect.contains(x, y) {
                     if platform::copy_to_clipboard(CARD_NUMBER) {
                         self.copied = true;
@@ -824,6 +792,15 @@ impl App {
             }
             Mode::Hidden => {}
         }
+    }
+}
+
+fn window_id(window: &Window) -> Option<u32> {
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    match window.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Xlib(handle) => u32::try_from(handle.window).ok(),
+        RawWindowHandle::Xcb(handle) => Some(handle.window.get()),
+        _ => None,
     }
 }
 
@@ -864,6 +841,8 @@ impl ApplicationHandler<UserEvent> for App {
         }
         let window_attributes = Window::default_attributes()
             .with_title("Segah")
+            // WM_CLASS, so GNOME matches the window to segah.desktop.
+            .with_name("segah", "segah")
             .with_decorations(false)
             .with_transparent(true)
             .with_window_level(WindowLevel::AlwaysOnTop)
@@ -880,36 +859,26 @@ impl ApplicationHandler<UserEvent> for App {
         };
         self.window = Some(window.clone());
 
-        // softbuffer 0.4: the Context owns a display handle and the Surface
-        // borrows the Context. Leak the Context once (it lives as long as
-        // the window, i.e. forever for this daemon) so the Surface has a
-        // stable context to point at.
-        let context = match softbuffer::Context::new(window.clone()) {
-            Ok(context) => context,
-            Err(err) => {
-                eprintln!("segah: could not create the drawing context: {err}");
+        let presenter = match window_id(&window).map(Presenter::new) {
+            Some(Ok(presenter)) => presenter,
+            Some(Err(err)) => {
+                eprintln!("segah: could not set up drawing: {err}");
+                target.exit();
+                return;
+            }
+            None => {
+                eprintln!("segah: the window is not an X11 window");
                 target.exit();
                 return;
             }
         };
-        let context: &'static softbuffer::Context<Arc<Window>> = Box::leak(Box::new(context));
-        match softbuffer::Surface::new(context, window.clone()) {
-            Ok(surface) => self.surface = Some(surface),
-            Err(err) => {
-                // e.g. an X11 server without a 32-bit ARGB visual: nothing
-                // sensible to draw into, so exit cleanly instead of dying.
-                eprintln!("segah: could not create the drawing surface: {err}");
-                target.exit();
-                return;
-            }
-        }
+        self.presenter = Some(presenter);
 
         self.text = Some(TextSys::new());
 
         // X11 helpers: hover source + a plain connection for the focus hint.
         self.hover = HoverSource::connect();
         if self.hover.is_some() {
-            self.x11_conn = x11rb::connect(None).ok().map(|(conn, _)| conn);
             self.placement = self
                 .hover
                 .as_ref()
@@ -920,7 +889,7 @@ impl ApplicationHandler<UserEvent> for App {
         let proxy = self.proxy.clone();
         if std::env::var_os("SEGAH_NO_TRAY").is_none() {
             let (tx, rx) = std::sync::mpsc::channel::<TrayMsg>();
-            let _ = crate::tray::spawn(tx, Arc::clone(&self.autostart_flag));
+            self.tray = Some(crate::tray::spawn(tx, Arc::clone(&self.autostart_flag)));
             let proxy2 = proxy.clone();
             std::thread::spawn(move || {
                 while let Ok(msg) = rx.recv() {
@@ -933,14 +902,14 @@ impl ApplicationHandler<UserEvent> for App {
         if let Some(listener) = self.listener.take() {
             let proxy3 = proxy.clone();
             std::thread::spawn(move || {
-                for stream in listener.incoming() {
-                    if let Ok(mut stream) = stream {
-                        use std::io::{BufRead, BufReader};
-                        let mut line = String::new();
-                        let mut reader = BufReader::new(&mut stream);
-                        if reader.read_line(&mut line).is_ok() {
-                            let _ = proxy3.send_event(UserEvent::Remote(line.trim().to_string()));
-                        }
+                for mut stream in listener.incoming().flatten() {
+                    use std::io::{BufRead, BufReader, Read};
+                    let mut line = String::new();
+                    // A silent or endless client must not stall the others.
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+                    let mut reader = BufReader::new((&mut stream).take(64));
+                    if reader.read_line(&mut line).is_ok() {
+                        let _ = proxy3.send_event(UserEvent::Remote(line.trim().to_string()));
                     }
                 }
             });
@@ -957,9 +926,7 @@ impl ApplicationHandler<UserEvent> for App {
         } else if self.reveal_on_start {
             self.show_popover_at_preferred();
         }
-        target.set_control_flow(ControlFlow::WaitUntil(
-            Instant::now() + POLL_INTERVAL,
-        ));
+        target.set_control_flow(ControlFlow::WaitUntil(Instant::now() + POLL_INTERVAL));
     }
 
     fn user_event(&mut self, target: &ActiveEventLoop, event: UserEvent) {
@@ -969,34 +936,14 @@ impl ApplicationHandler<UserEvent> for App {
         }
     }
 
-    fn window_event(
-        &mut self,
-        _target: &ActiveEventLoop,
-        window_id: WindowId,
-        event: WindowEvent,
-    ) {
-        let is_ours = self
-            .window
-            .as_ref()
-            .is_some_and(|w| w.id() == window_id);
+    fn window_event(&mut self, _target: &ActiveEventLoop, window_id: WindowId, event: WindowEvent) {
+        let is_ours = self.window.as_ref().is_some_and(|w| w.id() == window_id);
         if !is_ours {
             return;
         }
         match event {
             WindowEvent::RedrawRequested => self.present(),
-            WindowEvent::Resized(size) => {
-                let (w, h) = (size.width, size.height);
-                if (w, h) != self.surface_size && w > 0 && h > 0 {
-                    if let Some(surface) = &mut self.surface {
-                        let _ = surface.resize(
-                            std::num::NonZeroU32::new(w).unwrap_or(std::num::NonZeroU32::new(1).unwrap()),
-                            std::num::NonZeroU32::new(h).unwrap_or(std::num::NonZeroU32::new(1).unwrap()),
-                        );
-                        self.surface_size = (w, h);
-                    }
-                    self.request_redraw();
-                }
-            }
+            WindowEvent::Resized(_) => self.request_redraw(),
             WindowEvent::CursorMoved { position, .. } => {
                 self.on_cursor_moved((position.x, position.y));
             }
@@ -1021,7 +968,9 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                 }
             }
-            WindowEvent::Focused(false) => {
+            WindowEvent::Focused(true) => self.focused = true,
+            WindowEvent::Focused(false) if self.focused => {
+                self.focused = false;
                 // The About card hides when it loses activation, like the
                 // original. The popover never takes focus on X11 (hint
                 // above); on Wayland losing it means the user clicked away.
@@ -1055,11 +1004,7 @@ impl ApplicationHandler<UserEvent> for App {
                 self.hide_all_now();
             }
         }
-        if self.copied
-            && self
-                .copied_until
-                .is_some_and(|t| now >= t)
-        {
+        if self.copied && self.copied_until.is_some_and(|t| now >= t) {
             self.copied = false;
             self.copied_until = None;
             if self.mode == Mode::About {
@@ -1101,10 +1046,13 @@ impl ApplicationHandler<UserEvent> for App {
         if self.hover.is_some() {
             consider(self.last_poll + POLL_INTERVAL);
         }
-        target.set_control_flow(match next {
-            Some(t) => ControlFlow::WaitUntil(t),
-            None => ControlFlow::Wait,
-        });
+        if self.mode != Mode::Hidden || self.calendar.is_pending() {
+            consider(now + ACTIVE_INTERVAL);
+        }
+        consider(now + IDLE_INTERVAL);
+        if let Some(t) = next {
+            target.set_control_flow(ControlFlow::WaitUntil(t));
+        }
     }
 
     fn exiting(&mut self, _target: &ActiveEventLoop) {

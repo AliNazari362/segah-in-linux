@@ -54,8 +54,7 @@ pub fn gregorian_to_jalali(year: i32, month: i32, day: i32) -> Date {
     let gm = month - 1;
     let gd = day - 1;
 
-    let mut gregorian_day_number =
-        365 * gy + (gy + 3) / 4 - (gy + 99) / 100 + (gy + 399) / 400;
+    let mut gregorian_day_number = 365 * gy + (gy + 3) / 4 - (gy + 99) / 100 + (gy + 399) / 400;
     for i in 0..gm {
         gregorian_day_number += GREGORIAN_MONTH_DAYS[i as usize];
     }
@@ -95,13 +94,7 @@ pub fn gregorian_to_hijri(year: i32, month: i32, day: i32) -> Date {
     let a = (14 - month) as i64 / 12;
     let y = year as i64 + 4800 - a;
     let m = month as i64 + 12 * a - 3;
-    let julian_day = day as i64
-        + (153 * m + 2) / 5
-        + 365 * y
-        + y / 4
-        - y / 100
-        + y / 400
-        - 32045;
+    let julian_day = day as i64 + (153 * m + 2) / 5 + 365 * y + y / 4 - y / 100 + y / 400 - 32045;
 
     let mut l = julian_day - 1948440 + 10632;
     let n = (l - 1) / 10631;
@@ -112,17 +105,10 @@ pub fn gregorian_to_hijri(year: i32, month: i32, day: i32) -> Date {
     let hijri_month = (24 * l) / 709;
     let hijri_day = l - ((709 * hijri_month) / 24);
     let hijri_year = 30 * n + j - 30;
-    if hijri_year <= 0
-        || !(1..=12).contains(&hijri_month)
-        || !(1..=30).contains(&hijri_day)
-    {
+    if hijri_year <= 0 || !(1..=12).contains(&hijri_month) || !(1..=30).contains(&hijri_day) {
         return Date::default();
     }
-    Date::new(
-        hijri_year as i32,
-        hijri_month as i32,
-        hijri_day as i32,
-    )
+    Date::new(hijri_year as i32, hijri_month as i32, hijri_day as i32)
 }
 
 /// Formats a date as `yyyy/MM/dd` with ASCII digits.

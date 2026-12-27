@@ -2,185 +2,46 @@ name: CI
 
 on:
   push:
+    branches: [main]
   pull_request:
 
 jobs:
   linux:
-    name: Build, test and render (Linux)
     runs-on: ubuntu-24.04
     steps:
-      - name: Check out the repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
       - name: Install system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y \
-            libxcb1-dev libxkbcommon-dev libwayland-dev libegl1-mesa-dev \
-            libx11-dev libdbus-1-dev libxkbcommon-x11-0 xvfb curl
+          sudo apt-get install -y libdbus-1-dev pkg-config libxkbcommon-x11-0 \
+            libxcursor1 libxi6 libxrandr2 xvfb xdotool
 
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Run tests
-        id: test
-        continue-on-error: true
-        run: |
-          set -o pipefail
-          cargo test 2>&1 | tee /tmp/test.log
-
-      - name: Report compiler errors as annotations
-        if: steps.test.outcome == 'failure'
-        run: |
-          python3 - <<'PYEOF'
-          import re
-          text = open('/tmp/test.log', errors='replace').read()
-          text = re.sub(r'\x1b\[[0-9;]*m', '', text)
-          lines = text.splitlines()
-          emitted = 0
-          i = 0
-          def is_failure(line):
-              return (
-                  line.startswith('error')
-                  or 'FAILED' in line
-                  or 'panicked at' in line
-              )
-          while i < len(lines) and emitted < 40:
-              line = lines[i]
-              if is_failure(line):
-                  block = [line]
-                  j = i + 1
-                  while j < len(lines) and len(block) < 7 and lines[j].strip():
-                      block.append(lines[j])
-                      j += 1
-                  msg = ' '.join(b.strip() for b in block)
-                  msg = msg.replace('%', '%25').replace('\r', ' ').replace('\n', ' ')
-                  print(f'::error::{msg}')
-                  emitted += 1
-                  i = j
-              else:
-                  i += 1
-          if emitted == 0:
-              tail = ' | '.join(lines[-5:])
-              print(f'::error::cargo test failed: {tail[:800]}')
-          PYEOF
-
-      - name: Fail the job if tests failed
-        if: steps.test.outcome == 'failure'
-        run: exit 1
-
-      - name: Build the release binary
-        run: cargo build --release
-
-      - name: Render sample cards (visual check)
-        run: |
-          ./target/release/segah --render-popover popover.png
-          ./target/release/segah --render-popover popover-holiday.png --sample holiday
-          ./target/release/segah --render-popover popover-offline.png --sample offline
-          ./target/release/segah --render-popover popover-many.png --sample many
-          ./target/release/segah --render-popover popover-2x.png --scale 2
-          ./target/release/segah --render-about about.png
-
-      - name: Emit rendered cards as base64 annotations (visual check)
-        run: |
-          python3 - <<'PYEOF'
-          import base64
-          for name in ["popover.png", "about.png", "popover-holiday.png"]:
-              try:
-                  data = open(name, "rb").read()
-              except OSError:
-                  continue
-              b64 = base64.b64encode(data).decode()
-              for i in range(0, len(b64), 4000):
-                  print(f"::warning::IMG:{name}:{i//4000}:{b64[i:i+4000]}")
-              print(f"::warning::IMG:{name}:DONE:{len(data)}:{len(b64)}")
-          PYEOF
-
-      - name: Syntax-check GNOME extension (parse only)
-        run: |
-          if command -v node >/dev/null 2>&1; then
-            cp packaging/gnome-extension/segah-clock-hover@alinazari362.github.io/extension.js /tmp/ext.mjs
-            node --check /tmp/ext.mjs
-          fi
-
-      - name: Headless daemon smoke test (Xvfb)
-        id: smoke
-        continue-on-error: true
-        run: |
-          cat > /tmp/smoke.sh <<'EOS'
-          set -eu
-          ./target/release/segah > /tmp/daemon.log 2>&1 &
-          APP=$!
-          trap 'kill $APP 2>/dev/null || true' EXIT
-          sleep 3
-          if ! kill -0 $APP 2>/dev/null; then
-            echo "daemon died during startup"
-            cat /tmp/daemon.log || true
-            exit 1
-          fi
-          ./target/release/segah --toggle
-          sleep 2
-          ./target/release/segah --show
-          sleep 1
-          ./target/release/segah --about
-          sleep 2
-          ./target/release/segah --hide
-          sleep 1
-          ./target/release/segah --exit
-          wait $APP
-          EOS
-          export SEGAH_SOCKET="$RUNNER_TEMP/segah.sock"
-          export SEGAH_STATE_DIR="$RUNNER_TEMP/segah-state"
-          export SEGAH_NO_TRAY=1
-          set +e
-          xvfb-run -a -s "-screen 0 1280x800x32" bash /tmp/smoke.sh > /tmp/smoke.log 2>&1
-          SMOKE_RC=$?
-          set -e
-          echo "--- daemon log ---" >> /tmp/smoke.log
-          cat /tmp/daemon.log >> /tmp/smoke.log 2>/dev/null || true
-          cp /tmp/smoke.log ./smoke.log || true
-          exit $SMOKE_RC
-
-      - name: Report smoke failure as annotations
-        if: steps.smoke.outcome == 'failure'
-        run: |
-          python3 - <<'PYEOF'
-          import re
-          text = open('/tmp/smoke.log', errors='replace').read()
-          text = re.sub(r'\x1b\[[0-9;]*m', '', text)
-          lines = text.splitlines()
-          emitted = 0
-          for i, line in enumerate(lines):
-              if emitted >= 15:
-                  break
-              low = line.lower()
-              if 'panic' in low or 'died' in low or 'error' in low or 'failed' in low:
-                  block = ' '.join(lines[i:i+3])
-                  block = block.replace('%', '%25')
-                  print(f'::error::{block[:900]}')
-                  emitted += 1
-          if emitted == 0 and lines:
-              tail = ' | '.join(lines[-6:]).replace('%', '%25')
-              print(f'::error::smoke test failed: {tail[:900]}')
-          PYEOF
-
-      - name: Fail the job if smoke test failed
-        if: steps.smoke.outcome == 'failure'
-        run: exit 1
-
-      - name: Upload build artifacts
-        if: always()
-        uses: actions/upload-artifact@v4
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          name: segah-linux
-          if-no-files-found: warn
-          path: |
-            target/release/segah
-            Cargo.lock
-            popover.png
-            popover-holiday.png
-            popover-offline.png
-            popover-many.png
-            popover-2x.png
-            about.png
-            smoke.log
+          components: rustfmt, clippy
+
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+
+      - name: End-to-end test (virtual X server)
+        run: xvfb-run -a -s "-screen 0 1280x800x24" scripts/smoke-test.sh
+
+      - name: Check the GNOME extension parses
+        run: |
+          cp packaging/gnome-extension/*/extension.js /tmp/extension.mjs
+          node --check /tmp/extension.mjs
+
+      - name: Render sample cards
+        run: |
+          for sample in default holiday offline many; do
+            target/release/segah --render-popover "popover-$sample.png" --sample "$sample"
+          done
+          target/release/segah --render-about about.png
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rendered-cards
+          path: '*.png'

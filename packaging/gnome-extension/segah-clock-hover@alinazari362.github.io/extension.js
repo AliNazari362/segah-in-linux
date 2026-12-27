@@ -23,6 +23,8 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 const HOVER_DELAY_MS = 500;
 const PLACE_POLL_MS = 50;
 const PLACE_TIMEOUT_MS = 2000;
+const LEAVE_POLL_MS = 200;
+const HOVER_MARGIN = 34; // px of tolerance around the card
 const PLACE_GAP = 6; // px between clock and card, as in the Windows build
 const APP_TITLE = 'Segah';
 
@@ -42,24 +44,26 @@ export default class SegahClockHoverExtension extends Extension {
         this._pressId = 0;
         this._enterTimer = 0;
         this._placeTimer = 0;
+        this._leaveTimer = 0;
         this._shownByHover = false;
 
-        if (!Meta.is_wayland_compositor())
+        // Removed in newer GNOME releases, which are Wayland only.
+        if (Meta.is_wayland_compositor?.() === false)
             return; // X11: Segah's own pointer polling covers this.
 
-        const area = Main.panel?.statusArea?.dateMenu;
-        const actor = area?.actor ?? area;
+        const actor = Main.panel?.statusArea?.dateMenu;
         if (!actor)
             return;
         this._clockActor = actor;
 
         this._enterId = actor.connect('enter-event', () => {
+            this._cancelLeave();
             this._scheduleShow();
             return Clutter.EVENT_PROPAGATE;
         });
         this._leaveId = actor.connect('leave-event', () => {
             this._cancelEnter();
-            this._hideIfShownByHover();
+            this._hideWhenPointerAway();
             return Clutter.EVENT_PROPAGATE;
         });
         this._pressId = actor.connect('button-press-event', () => {
@@ -113,7 +117,41 @@ export default class SegahClockHoverExtension extends Extension {
         }
     }
 
+    // The pointer has left the clock. Keep the card while the pointer is on
+    // its way to it or over it, so its links can be clicked.
+    _hideWhenPointerAway() {
+        this._cancelLeave();
+        if (!this._shownByHover)
+            return;
+        this._leaveTimer = GLib.timeout_add(
+            GLib.PRIORITY_DEFAULT, LEAVE_POLL_MS, () => {
+                if (this._pointerOverCard())
+                    return GLib.SOURCE_CONTINUE;
+                this._leaveTimer = 0;
+                this._hideIfShownByHover();
+                return GLib.SOURCE_REMOVE;
+            });
+    }
+
+    _pointerOverCard() {
+        const win = this._findSegahWindow();
+        if (!win)
+            return false;
+        const [x, y] = global.get_pointer();
+        const r = win.get_frame_rect();
+        return x >= r.x - HOVER_MARGIN && x < r.x + r.width + HOVER_MARGIN &&
+            y >= r.y - HOVER_MARGIN && y < r.y + r.height + HOVER_MARGIN;
+    }
+
+    _cancelLeave() {
+        if (this._leaveTimer) {
+            GLib.source_remove(this._leaveTimer);
+            this._leaveTimer = 0;
+        }
+    }
+
     _hideIfShownByHover() {
+        this._cancelLeave();
         this._cancelPlace();
         if (this._shownByHover) {
             this._shownByHover = false;
@@ -168,8 +206,7 @@ export default class SegahClockHoverExtension extends Extension {
                     Math.min(x, work.x + work.width - frame.width - 4));
                 y = Math.max(work.y + 4,
                     Math.min(y, work.y + work.height - frame.height - 4));
-                win.move_frame(global.get_current_time(),
-                    Math.round(x), Math.round(y));
+                win.move_frame(true, Math.round(x), Math.round(y));
                 this._placeTimer = 0;
                 return GLib.SOURCE_REMOVE;
             }

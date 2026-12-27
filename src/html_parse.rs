@@ -171,7 +171,10 @@ fn text_of(html: &[char]) -> String {
             };
             let end = index + end_offset;
             let tag_start: String = html[index..(index + 4).min(html.len())].iter().collect();
-            if tag_start.starts_with("<br") || tag_start.starts_with("</p>") || tag_start.starts_with("</div") {
+            if tag_start.starts_with("<br")
+                || tag_start.starts_with("</p>")
+                || tag_start.starts_with("</div")
+            {
                 plain.push(' ');
             }
             index = end + 1;
@@ -469,7 +472,7 @@ fn month_name_from_line(line: &str) -> String {
     };
     let mut name = String::new();
     let mut token: Vec<char> = Vec::new();
-    let mut flush = |token: &mut Vec<char>, name: &mut String| {
+    let flush = |token: &mut Vec<char>, name: &mut String| {
         if token.is_empty() {
             return;
         }
@@ -620,16 +623,14 @@ fn parse_occasions(html: &[char], occasions: &mut Vec<Occasion>) {
         let mut element_end = tag.tag_end + 1;
         if !tag.self_closing
             && !is_void_tag(&tag.name)
-            && (!find_element_end(html, &tag, &mut element_end)
-                || element_end > list.content_end)
+            && (!find_element_end(html, &tag, &mut element_end) || element_end > list.content_end)
         {
             break;
         }
         if tag.name == "div" || tag.name == "a" {
             // The site's holiday marker is a "__holiday" class on the item's
             // own root element.
-            let opening_tag: String =
-                html[position..=tag.tag_end].iter().collect();
+            let opening_tag: String = html[position..=tag.tag_end].iter().collect();
             let holiday = opening_tag.contains("__holiday");
             let url = if tag.name == "a" {
                 href_of(&html[position..=tag.tag_end])
@@ -638,11 +639,7 @@ fn parse_occasions(html: &[char], occasions: &mut Vec<Occasion>) {
             };
             let text = title_of(html, tag.tag_end + 1, element_end);
             if !text.is_empty() {
-                occasions.push(Occasion {
-                    text,
-                    url,
-                    holiday,
-                });
+                occasions.push(Occasion { text, url, holiday });
             }
         }
         position = element_end;
@@ -661,12 +658,7 @@ fn parse_occasions(html: &[char], occasions: &mut Vec<Occasion>) {
     *occasions = holidays;
 }
 
-fn parse_three_dates(
-    html: &[char],
-    label: &str,
-    date: &mut Date,
-    month_name: &mut String,
-) {
+fn parse_three_dates(html: &[char], label: &str, date: &mut Date, month_name: &mut String) {
     // `//p[normalize-space()='...']/following-sibling::p[1]` holds the date.
     let mut after_label = 0;
     if !find_element_with_text(html, "p", &chars_of(label), &mut after_label) {
@@ -787,10 +779,7 @@ mod tests {
         // trailing bracketed date span removed.
         assert_eq!(snapshot.occasions.len(), 2);
         assert!(snapshot.occasions[0].holiday);
-        assert_eq!(
-            snapshot.occasions[0].url,
-            "https://www.time.ir/event/1"
-        );
-        assert_eq!(snapshot.occasions[1].text.contains('['), false);
+        assert_eq!(snapshot.occasions[0].url, "https://www.time.ir/event/1");
+        assert!(!snapshot.occasions[1].text.contains('['));
     }
 }
