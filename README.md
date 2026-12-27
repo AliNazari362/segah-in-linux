@@ -25,14 +25,36 @@ by the platforms rather than by choice:
   moving away closes it, clicking the clock still opens your desktop's own
   calendar, and clicking elsewhere dismisses the cards at once.
 * **Wayland sessions:** compositors deliberately expose no global pointer
-  position to clients, so hover detection is impossible there. Instead the
-  popover is toggled by:
+  position and no other windows' geometry to clients, so a client app cannot
+  detect hovering over the panel clock by itself — that part of the Windows
+  behaviour is protocol-forbidden on Wayland, not skipped. The popover is
+  shown/hidden by:
   * clicking the tray icon (KDE/Xfce natively; GNOME needs the
     [AppIndicator extension](https://extensions.gnome.org/extension/615/appindicator-support/) — GNOME intentionally has no tray otherwise),
   * running `segah --toggle` — bind it to a keyboard shortcut, e.g.
     *GNOME Settings → Keyboard → Custom Shortcuts → Add* with command
     `segah --toggle`,
   * or launching **Segah** from your app grid (its desktop entry toggles).
+
+  On **GNOME/Wayland** there is one legitimate way to get the original
+  hover behaviour back: the optional extension in
+  `packaging/gnome-extension/` watches the clock actor inside the shell
+  (500 ms steady-hover delay, click left to GNOME's calendar, card placed
+  right against the clock). Install it with:
+
+  ```bash
+  cp -r packaging/gnome-extension/segah-clock-hover@alinazari362.github.io \
+      ~/.local/share/gnome-shell/extensions/
+  gnome-extensions enable segah-clock-hover@alinazari362.github.io
+  # then log out and back in once (Wayland cannot restart the shell in place)
+  ```
+
+  It is a no-op on X11 (where Segah hovers natively) and no-op on other
+  desktops; the daemon itself stays desktop-independent. On wlroots/KDE
+  Wayland compositors the toggle window is placed by the compositor
+  (clients may not position toplevels on Wayland; GNOME/Mutter likewise
+  does not implement `wlr-layer-shell`, so there is no client-side way to
+  anchor the card there without the extension above).
 
 Everything else is identical: one background daemon, single instance,
 fetch-once-per-day from time.ir with an on-disk cache, and the local

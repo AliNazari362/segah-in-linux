@@ -24,4 +24,8 @@ package() {
   install -Dm755 target/release/segah "$pkgdir/usr/bin/segah"
   install -Dm644 resources/segah.png "$pkgdir/usr/share/pixmaps/segah.png"
   install -Dm644 packaging/segah.desktop "$pkgdir/usr/share/applications/segah.desktop"
+  # Optional GNOME/Wayland clock-hover helper (no-op on X11/other desktops).
+  local ext="packaging/gnome-extension/segah-clock-hover@alinazari362.github.io"
+  install -Dm644 "$ext/metadata.json" "$pkgdir/usr/share/gnome-shell/extensions/segah-clock-hover@alinazari362.github.io/metadata.json"
+  install -Dm644 "$ext/extension.js" "$pkgdir/usr/share/gnome-shell/extensions/segah-clock-hover@alinazari362.github.io/extension.js"
 }

@@ -81,14 +81,28 @@ jobs:
           ./target/release/segah --render-popover popover-2x.png --scale 2
           ./target/release/segah --render-about about.png
 
+      - name: Syntax-check GNOME extension (parse only)
+        run: |
+          if command -v node >/dev/null 2>&1; then
+            cp packaging/gnome-extension/segah-clock-hover@alinazari362.github.io/extension.js /tmp/ext.mjs
+            node --check /tmp/ext.mjs
+          fi
+
       - name: Headless daemon smoke test (Xvfb)
+        id: smoke
+        continue-on-error: true
         run: |
           cat > /tmp/smoke.sh <<'EOS'
           set -eu
-          ./target/release/segah &
+          ./target/release/segah > /tmp/daemon.log 2>&1 &
           APP=$!
           trap 'kill $APP 2>/dev/null || true' EXIT
           sleep 3
+          if ! kill -0 $APP 2>/dev/null; then
+            echo "daemon died during startup"
+            cat /tmp/daemon.log || true
+            exit 1
+          fi
           ./target/release/segah --toggle
           sleep 2
           ./target/release/segah --show
@@ -103,9 +117,44 @@ jobs:
           export SEGAH_SOCKET="$RUNNER_TEMP/segah.sock"
           export SEGAH_STATE_DIR="$RUNNER_TEMP/segah-state"
           export SEGAH_NO_TRAY=1
-          xvfb-run -a -s "-screen 0 1280x800x24" bash /tmp/smoke.sh
+          set +e
+          xvfb-run -a -s "-screen 0 1280x800x24" bash /tmp/smoke.sh > /tmp/smoke.log 2>&1
+          SMOKE_RC=$?
+          set -e
+          echo "--- daemon log ---" >> /tmp/smoke.log
+          cat /tmp/daemon.log >> /tmp/smoke.log 2>/dev/null || true
+          cp /tmp/smoke.log ./smoke.log || true
+          exit $SMOKE_RC
+
+      - name: Report smoke failure as annotations
+        if: steps.smoke.outcome == 'failure'
+        run: |
+          python3 - <<'PYEOF'
+          import re
+          text = open('/tmp/smoke.log', errors='replace').read()
+          text = re.sub(r'\x1b\[[0-9;]*m', '', text)
+          lines = text.splitlines()
+          emitted = 0
+          for i, line in enumerate(lines):
+              if emitted >= 15:
+                  break
+              low = line.lower()
+              if 'panic' in low or 'died' in low or 'error' in low or 'failed' in low:
+                  block = ' '.join(lines[i:i+3])
+                  block = block.replace('%', '%25')
+                  print(f'::error::{block[:900]}')
+                  emitted += 1
+          if emitted == 0 and lines:
+              tail = ' | '.join(lines[-6:]).replace('%', '%25')
+              print(f'::error::smoke test failed: {tail[:900]}')
+          PYEOF
+
+      - name: Fail the job if smoke test failed
+        if: steps.smoke.outcome == 'failure'
+        run: exit 1
 
       - name: Upload build artifacts
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: segah-linux
@@ -119,3 +168,4 @@ jobs:
             popover-many.png
             popover-2x.png
             about.png
+            smoke.log

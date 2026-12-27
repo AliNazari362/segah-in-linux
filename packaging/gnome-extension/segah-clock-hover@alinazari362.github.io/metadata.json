@@ -1,0 +1,7 @@
+{
+  "name": "Segah Clock Hover (Wayland)",
+  "description": "Shows the Segah date popover when hovering GNOME's panel clock on Wayland, where client apps cannot watch the global pointer themselves.",
+  "uuid": "segah-clock-hover@alinazari362.github.io",
+  "shell-version": ["45", "46", "47", "48", "49", "50"],
+  "url": "https://github.com/AliNazari362/segah-in-linux"
+}
