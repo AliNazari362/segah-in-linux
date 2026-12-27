@@ -10,7 +10,8 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 
-use ksni::{MenuItem, TrayMethods};
+use ksni::menu::{CheckmarkItem, StandardItem};
+use ksni::{MenuItem, Tray};
 
 #[derive(Clone, Debug)]
 pub enum TrayMsg {
@@ -36,12 +37,12 @@ impl SegahTray {
     }
 }
 
-impl TrayMethods for SegahTray {
+impl Tray for SegahTray {
     fn icon_pixmap(&self) -> Vec<ksni::Icon> {
         vec![ksni::Icon {
             width: ICON_SIZE,
             height: ICON_SIZE,
-            data: ICON_ARGB.iter().map(|&b| b as i8).collect(),
+            data: ICON_ARGB.to_vec(),
         }]
     }
 
@@ -57,41 +58,46 @@ impl TrayMethods for SegahTray {
         self.send(TrayMsg::Activate(x, y));
     }
 
-    fn menu(&mut self) -> Vec<MenuItem<Self>> {
+    fn menu(&self) -> Vec<MenuItem<Self>> {
         let tx_dates = self.tx.clone();
         let tx_about = self.tx.clone();
         let tx_start = self.tx.clone();
         let tx_exit = self.tx.clone();
         vec![
-            MenuItem::Item {
+            StandardItem {
                 label: "Show dates".to_string(),
                 activate: Box::new(move |_| {
                     let _ = tx_dates.send(TrayMsg::TogglePopover);
                 }),
-                submenu: Vec::new(),
-            },
-            MenuItem::CheckmarkItem {
+                ..Default::default()
+            }
+            .into(),
+            CheckmarkItem {
                 label: "Start at login".to_string(),
                 checked: self.autostart.load(Ordering::SeqCst),
                 activate: Box::new(move |_| {
                     let _ = tx_start.send(TrayMsg::ToggleAutostart);
                 }),
-            },
-            MenuItem::Item {
+                ..Default::default()
+            }
+            .into(),
+            StandardItem {
                 label: "About".to_string(),
                 activate: Box::new(move |_| {
                     let _ = tx_about.send(TrayMsg::ShowAbout);
                 }),
-                submenu: Vec::new(),
-            },
+                ..Default::default()
+            }
+            .into(),
             MenuItem::Separator,
-            MenuItem::Item {
+            StandardItem {
                 label: "Exit".to_string(),
                 activate: Box::new(move |_| {
                     let _ = tx_exit.send(TrayMsg::Exit);
                 }),
-                submenu: Vec::new(),
-            },
+                ..Default::default()
+            }
+            .into(),
         ]
     }
 }
@@ -110,13 +116,9 @@ pub fn spawn(
                 .enable_all()
                 .build()
                 .ok()?;
-            let _ = runtime.block_on(async move {
-                let tray = SegahTray { tx, autostart };
-                if let Ok(tray) = ksni::Tray::new(tray) {
-                    let _ = tray.spawn().await;
-                    std::future::pending::<()>().await;
-                }
-            });
+            let service = ksni::TrayService::new(SegahTray { tx, autostart });
+            service.spawn();
+            let _ = runtime.block_on(std::future::pending::<()>());
             Some(())
         })
         .ok()

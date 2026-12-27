@@ -18,9 +18,9 @@ use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, MouseButton, WindowEvent};
-use winit::event_loop::{ControlFlow, EventLoopWindowTarget};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::keyboard::{KeyCode, PhysicalKey};
-use winit::window::{CursorIcon, Window, WindowBuilder, WindowId, WindowLevel};
+use winit::window::{CursorIcon, Window, WindowId, WindowLevel};
 
 use tiny_skia::Pixmap;
 
@@ -63,11 +63,12 @@ pub struct App {
     pending_about: bool,
 
     window: Option<Arc<Window>>,
-    surface: Option<&'static mut softbuffer::Surface<'static, Window>>,
+    surface: Option<softbuffer::Surface<Arc<Window>, Arc<Window>>>,
+    proxy: EventLoopProxy<UserEvent>,
     surface_size: (u32, u32),
     // Kept only to drop the connection politely at exit; used to set the
     // X11 "do not focus" hint on the popover window.
-    x11_conn: Option<x11rb::RustConnection>,
+    x11_conn: Option<x11rb::rust_connection::RustConnection>,
 
     text: Option<TextSys>,
     calendar: CalendarService,
@@ -109,9 +110,11 @@ impl App {
         autostart_flag: Arc<AtomicBool>,
         reveal_on_start: bool,
         pending_about: bool,
+        proxy: EventLoopProxy<UserEvent>,
     ) -> Self {
         Self {
             listener: Some(listener),
+            proxy,
             autostart_flag,
             reveal_on_start,
             pending_about,
@@ -484,7 +487,7 @@ impl App {
         }
     }
 
-    fn handle_tray(&mut self, msg: TrayMsg, target: &EventLoopWindowTarget<UserEvent>) {
+    fn handle_tray(&mut self, msg: TrayMsg, target: &ActiveEventLoop) {
         match msg {
             TrayMsg::Activate(x, y) => {
                 if self.mode != Mode::Hidden {
@@ -529,7 +532,7 @@ impl App {
             .unwrap_or(Rect::new(0.0, 0.0, 1280.0, 720.0))
     }
 
-    fn handle_remote(&mut self, cmd: &str, target: &EventLoopWindowTarget<UserEvent>) {
+    fn handle_remote(&mut self, cmd: &str, target: &ActiveEventLoop) {
         match cmd {
             "toggle" => self.toggle_popover(),
             "show" => {
@@ -556,7 +559,7 @@ impl App {
         }
     }
 
-    fn begin_shutdown(&mut self, target: &EventLoopWindowTarget<UserEvent>) {
+    fn begin_shutdown(&mut self, target: &ActiveEventLoop) {
         if self.shutting_down {
             return;
         }
@@ -845,34 +848,38 @@ fn composite(src: &Pixmap, alpha: f32, dy: i32) -> Pixmap {
 }
 
 impl ApplicationHandler<UserEvent> for App {
-    fn resumed(&mut self, target: &EventLoopWindowTarget<UserEvent>) {
+    fn resumed(&mut self, target: &ActiveEventLoop) {
         if self.window.is_some() || self.shutting_down {
             return;
         }
-        let window = Arc::new(
-            WindowBuilder::new()
-                .with_title("Segah")
-                .with_decorations(false)
-                .with_transparent(true)
-                .with_window_level(WindowLevel::AlwaysOnTop)
-                .with_resizable(false)
-                .with_visible(false)
-                .with_inner_size(LogicalSize::new(360.0, 240.0))
-                .build(target)
-                .expect("create Segah window"),
-        );
+        let window_attributes = Window::default_attributes()
+            .with_title("Segah")
+            .with_decorations(false)
+            .with_transparent(true)
+            .with_window_level(WindowLevel::AlwaysOnTop)
+            .with_resizable(false)
+            .with_visible(false)
+            .with_inner_size(LogicalSize::new(360.0, 240.0));
+        let window = match target.create_window(window_attributes) {
+            Ok(window) => Arc::new(window),
+            Err(err) => {
+                eprintln!("segah: could not create the window: {err}");
+                target.exit();
+                return;
+            }
+        };
         self.window = Some(window.clone());
 
-        // softbuffer 0.4 ties a Surface to its Context; leaking the context
-        // (and the surface) once gives them the 'static lifetime the window
-        // needs and costs nothing for a window that lives as long as we do.
-        let window_ref: &Window = &window;
-        let context: &'static softbuffer::Context = Box::leak(Box::new(
-            softbuffer::Context::new(window_ref).expect("softbuffer context"),
+        // softbuffer 0.4: the Context owns a display handle and the Surface
+        // borrows the Context. Leak the Context once (it lives as long as
+        // the window, i.e. forever for this daemon) so the Surface has a
+        // stable context to point at.
+        let context: &'static softbuffer::Context<Arc<Window>> = Box::leak(Box::new(
+            softbuffer::Context::new(window.clone()).expect("softbuffer context"),
         ));
         let surface =
-            softbuffer::Surface::new(context, window_ref).expect("softbuffer surface");
-        self.surface = Some(Box::leak(Box::new(surface)));
+            softbuffer::Surface::new(context, window.clone()).expect("softbuffer surface");
+        self.surface = Some(surface);
 
         self.text = Some(TextSys::new());
 
@@ -887,7 +894,7 @@ impl ApplicationHandler<UserEvent> for App {
         }
 
         // Tray icon: messages are bridged onto the event loop.
-        let proxy = target.create_proxy();
+        let proxy = self.proxy.clone();
         if std::env::var_os("SEGAH_NO_TRAY").is_none() {
             let (tx, rx) = std::sync::mpsc::channel::<TrayMsg>();
             let _ = crate::tray::spawn(tx, Arc::clone(&self.autostart_flag));
@@ -932,9 +939,16 @@ impl ApplicationHandler<UserEvent> for App {
         ));
     }
 
+    fn user_event(&mut self, target: &ActiveEventLoop, event: UserEvent) {
+        match event {
+            UserEvent::Tray(msg) => self.handle_tray(msg, target),
+            UserEvent::Remote(cmd) => self.handle_remote(&cmd, target),
+        }
+    }
+
     fn window_event(
         &mut self,
-        _target: &EventLoopWindowTarget<UserEvent>,
+        _target: &ActiveEventLoop,
         window_id: WindowId,
         event: WindowEvent,
     ) {
@@ -1004,7 +1018,7 @@ impl ApplicationHandler<UserEvent> for App {
         }
     }
 
-    fn about_to_wait(&mut self, target: &EventLoopWindowTarget<UserEvent>) {
+    fn about_to_wait(&mut self, target: &ActiveEventLoop) {
         if self.shutting_down {
             return;
         }
@@ -1070,7 +1084,7 @@ impl ApplicationHandler<UserEvent> for App {
         });
     }
 
-    fn exiting(&mut self, _target: &EventLoopWindowTarget<UserEvent>) {
+    fn exiting(&mut self, _target: &ActiveEventLoop) {
         self.calendar.stop();
     }
 }

@@ -8,10 +8,13 @@
 //! to the Windows one. Text shaping/layout is cosmic-text (HarfBuzz based),
 //! using the same embedded Vazirmatn UI font as the Windows build.
 
-use cosmic_text::{Attrs, Buffer, Cache, Color as TextColor, Family, FontSystem, Metrics, Shaping, Wrap};
+use cosmic_text::{
+    Attrs, Buffer, Color as TextColor, Family, FontSystem, Metrics, Shaping, SwashCache,
+    Wrap,
+};
 use tiny_skia::{
-    Color, FillRule, GradientStop, Paint, Path, PathBuilder, Pixmap, Point, Rect as SkRect,
-    Shader, SpreadMethod, Stroke, Transform,
+    Color, FillRule, GradientStop, LinearGradient, Paint, Path, PathBuilder, Pixmap, Point,
+    Rect as SkRect, Shader, SpreadMode, Stroke, Transform,
 };
 
 use crate::calendar::{format_date, to_persian_digits};
@@ -138,7 +141,7 @@ pub struct Measured {
 
 pub struct TextSys {
     font_system: FontSystem,
-    cache: Cache,
+    cache: SwashCache,
     family: String,
 }
 
@@ -150,7 +153,7 @@ impl TextSys {
         font_system.db_mut().load_font_data(EMBEDDED_FONT.to_vec());
         Self {
             font_system,
-            cache: Cache::new(),
+            cache: SwashCache::new(),
             family: font_family_name(EMBEDDED_FONT),
         }
     }
@@ -202,14 +205,11 @@ impl TextSys {
         let mut first_baseline = size * 0.8;
         for run in buffer.layout_runs() {
             lines += 1;
-            let mut line_width = 0f32;
-            for glyph in run.glyphs {
-                line_width = line_width.max(glyph.x + glyph.x_w);
-                if lines == 1 {
-                    first_baseline = glyph.line_y + glyph.y;
-                }
+            if lines == 1 {
+                // LayoutRun::line_y is the y offset of the baseline.
+                first_baseline = run.line_y;
             }
-            width = width.max(line_width);
+            width = width.max(run.line_w);
         }
         Measured {
             width,
@@ -287,11 +287,11 @@ impl TextSys {
             }
             let line_text: String = text[start..end].trim_end().to_string();
             if !seen_first {
-                first_baseline = glyphs[0].line_y + glyphs[0].y;
+                first_baseline = run.line_y;
                 seen_first = true;
             }
-            let width = glyphs.iter().map(|g| g.x + g.x_w).fold(0f32, f32::max);
-            lines.push((line_text, glyphs[0].line_y, width));
+            let width = glyphs.iter().map(|g| g.x + g.w).fold(0f32, f32::max);
+            lines.push((line_text, run.line_top, width));
         }
         let line_height = size * line_factor;
         let height = lines.len() as f32 * line_height;
@@ -347,13 +347,13 @@ impl TextSys {
             let line_width = run
                 .glyphs
                 .iter()
-                .map(|g| g.x + g.x_w)
+                .map(|g| g.x + g.w)
                 .fold(0f32, f32::max);
             for glyph in run.glyphs {
                 if glyph.start >= byte_start && glyph.start < byte_end {
                     min_x = min_x.min(glyph.x);
-                    max_x = max_x.max(glyph.x + glyph.x_w);
-                    line_y = glyph.line_y;
+                    max_x = max_x.max(glyph.x + glyph.w);
+                    line_y = run.line_top;
                     if align_right && rtl {
                         if let Some(w) = wrap_width {
                             shift = (w - line_width).max(0.0);
@@ -494,7 +494,7 @@ fn solid_paint(color: (u8, u8, u8)) -> Paint<'static> {
 fn card_gradient_paint(rect: Rect) -> Paint<'static> {
     let mut paint = Paint::default();
     paint.anti_alias = true;
-    paint.shader = Shader::linear_gradient(
+    paint.shader = LinearGradient::new(
         Point::from_xy(rect.x, rect.y),
         Point::from_xy(rect.x, rect.bottom()),
         vec![
@@ -504,9 +504,10 @@ fn card_gradient_paint(rect: Rect) -> Paint<'static> {
                 Color::from_rgba8(GRADIENT_BOTTOM.0, GRADIENT_BOTTOM.1, GRADIENT_BOTTOM.2, 255),
             ),
         ],
-        SpreadMethod::Pad,
+        SpreadMode::Pad,
         Transform::identity(),
-    );
+    )
+    .unwrap_or_else(|| Shader::SolidColor(Color::from_rgba8(GRADIENT_BOTTOM.0, GRADIENT_BOTTOM.1, GRADIENT_BOTTOM.2, 255)));
     paint
 }
 

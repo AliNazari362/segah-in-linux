@@ -219,7 +219,8 @@ fn run_daemon(socket: std::path::Path, reveal: bool, show_about: bool) -> i32 {
             return 1;
         }
     };
-    let mut application = app::App::new(listener, autostart_flag, reveal, show_about);
+    let proxy = event_loop.create_proxy();
+    let mut application = app::App::new(listener, autostart_flag, reveal, show_about, proxy);
     match event_loop.run_app(&mut application) {
         Ok(()) => 0,
         Err(err) => {
