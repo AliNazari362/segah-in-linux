@@ -14,7 +14,7 @@ use cosmic_text::{
 };
 use tiny_skia::{
     Color, FillRule, GradientStop, LinearGradient, Paint, Path, PathBuilder, Pixmap, Point,
-    Rect as SkRect, Shader, SpreadMode, Stroke, Transform,
+    PremultipliedColorU8, Rect as SkRect, Shader, SpreadMode, Stroke, Transform,
 };
 
 use crate::calendar::{format_date, to_persian_digits};
@@ -391,10 +391,15 @@ fn blend_pixel(pixmap: &mut Pixmap, x: i32, y: i32, w: u32, h: u32, c: TextColor
                 // `c` carries the text colour; its alpha is the glyph
                 // coverage. Blend source-over in premultiplied space.
                 let inv = 255 - alpha;
-                pixel.r = ((c.r as u32 * alpha) / 255 + pixel.r as u32 * inv / 255) as u8;
-                pixel.g = ((c.g as u32 * alpha) / 255 + pixel.g as u32 * inv / 255) as u8;
-                pixel.b = ((c.b as u32 * alpha) / 255 + pixel.b as u32 * inv / 255) as u8;
-                pixel.a = (alpha + pixel.a as u32 * inv / 255) as u8;
+                let out = PremultipliedColorU8::from_rgba(
+                    ((c.r as u32 * alpha) / 255 + pixel.red() as u32 * inv / 255) as u8,
+                    ((c.g as u32 * alpha) / 255 + pixel.green() as u32 * inv / 255) as u8,
+                    ((c.b as u32 * alpha) / 255 + pixel.blue() as u32 * inv / 255) as u8,
+                    (alpha + pixel.alpha() as u32 * inv / 255) as u8,
+                );
+                if let Some(out) = out {
+                    *pixel = out;
+                }
             }
         }
     }
@@ -1305,11 +1310,11 @@ mod tests {
         assert!(card.window_size.0 >= 340);
         assert!(card.window_size.1 > 100);
         // Corner outside the rounded card is transparent; centre is opaque.
-        assert_eq!(card.pixmap.pixels()[0].a, 0);
+        assert_eq!(card.pixmap.pixels()[0].alpha(), 0);
         let cx = (card.window_size.0 / 2) as usize;
         let cy = (card.window_size.1 / 2) as usize;
         let centre = cy * card.window_size.0 as usize + cx;
-        assert!(card.pixmap.pixels()[centre].a > 200);
+        assert!(card.pixmap.pixels()[centre].alpha() > 200);
         assert!(card.about_rect.is_some());
     }
 

@@ -22,7 +22,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorIcon, Window, WindowId, WindowLevel};
 
-use tiny_skia::Pixmap;
+use tiny_skia::{Pixmap, PremultipliedColorU8};
 
 use crate::content::{make_popover_content, PopoverContent};
 use crate::hover::{HoverSource, Placement};
@@ -247,7 +247,15 @@ impl App {
         let mut data = [0u8; 36];
         data[0..4].copy_from_slice(&1u32.to_le_bytes());
         data[4..8].copy_from_slice(&(if take_focus { 1u32 } else { 0u32 }).to_le_bytes());
-        let _ = conn.change_property(PropMode::Replace, xcb_window, atom, atom, 32, &data);
+        let _ = conn.change_property(
+            PropMode::REPLACE,
+            xcb_window,
+            atom,
+            atom,
+            32,
+            (data.len() / 4) as u32,
+            &data,
+        );
     }
 
     fn apply_card(&mut self, card: RenderedCard) {
@@ -262,9 +270,9 @@ impl App {
                 );
                 self.surface_size = (w, h);
             }
-            window.set_inner_size(PhysicalSize::new(w, h));
+            let _ = window.request_inner_size(PhysicalSize::new(w, h));
             window.set_outer_position(PhysicalPosition::new(x, y));
-            if !window.is_visible() {
+            if window.is_visible() != Some(true) {
                 window.set_visible(true);
             }
         }
@@ -297,7 +305,7 @@ impl App {
             return;
         }
         for (dst, src) in buffer.iter_mut().zip(pixels.iter()) {
-            *dst = ((src.a as u32) << 24) | ((src.r as u32) << 16) | ((src.g as u32) << 8) | src.b as u32;
+            *dst = ((src.alpha() as u32) << 24) | ((src.red() as u32) << 16) | ((src.green() as u32) << 8) | src.blue() as u32;
         }
         let _ = buffer.present();
     }
@@ -833,15 +841,17 @@ fn composite(src: &Pixmap, alpha: f32, dy: i32) -> Pixmap {
         let src_row = sy as usize * w as usize;
         let dst_row = y as usize * w as usize;
         for x in 0..w as usize {
-            let s = &src_pixels[src_row + x];
-            if s.a == 0 || ga == 0 {
+            let s = src_pixels[src_row + x];
+            if s.alpha() == 0 || ga == 0 {
                 continue;
             }
-            let d = &mut dst[dst_row + x];
-            d.r = (s.r as u32 * ga / 255) as u8;
-            d.g = (s.g as u32 * ga / 255) as u8;
-            d.b = (s.b as u32 * ga / 255) as u8;
-            d.a = (s.a as u32 * ga / 255) as u8;
+            dst[dst_row + x] = PremultipliedColorU8::from_rgba(
+                (s.red() as u32 * ga / 255) as u8,
+                (s.green() as u32 * ga / 255) as u8,
+                (s.blue() as u32 * ga / 255) as u8,
+                (s.alpha() as u32 * ga / 255) as u8,
+            )
+            .unwrap_or(PremultipliedColorU8::TRANSPARENT);
         }
     }
     out
