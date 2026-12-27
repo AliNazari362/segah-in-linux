@@ -23,7 +23,44 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Run tests
-        run: cargo test
+        id: test
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          cargo test 2>&1 | tee /tmp/test.log
+
+      - name: Report compiler errors as annotations
+        if: steps.test.outcome == 'failure'
+        run: |
+          python3 - <<'PYEOF'
+          import re
+          text = open('/tmp/test.log', errors='replace').read()
+          lines = text.splitlines()
+          emitted = 0
+          i = 0
+          while i < len(lines) and emitted < 40:
+              line = lines[i]
+              if line.startswith('error'):
+                  block = [line]
+                  j = i + 1
+                  while j < len(lines) and len(block) < 7 and lines[j].strip():
+                      block.append(lines[j])
+                      j += 1
+                  msg = ' '.join(b.strip() for b in block)
+                  msg = msg.replace('%', '%25').replace('\r', ' ').replace('\n', ' ')
+                  print(f'::error::{msg}')
+                  emitted += 1
+                  i = j
+              else:
+                  i += 1
+          if emitted == 0:
+              tail = ' | '.join(lines[-5:])
+              print(f'::error::cargo test failed: {tail[:800]}')
+          PYEOF
+
+      - name: Fail the job if tests failed
+        if: steps.test.outcome == 'failure'
+        run: exit 1
 
       - name: Build the release binary
         run: cargo build --release
