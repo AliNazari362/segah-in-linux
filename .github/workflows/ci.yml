@@ -17,7 +17,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y \
             libxcb1-dev libxkbcommon-dev libwayland-dev libegl1-mesa-dev \
-            libx11-dev xvfb curl
+            libx11-dev libdbus-1-dev xvfb curl
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -35,6 +35,7 @@ jobs:
           python3 - <<'PYEOF'
           import re
           text = open('/tmp/test.log', errors='replace').read()
+          text = re.sub(r'\x1b\[[0-9;]*m', '', text)
           lines = text.splitlines()
           emitted = 0
           i = 0
