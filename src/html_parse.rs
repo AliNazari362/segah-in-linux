@@ -580,7 +580,7 @@ fn title_of(html: &[char], mut position: usize, limit: usize) -> String {
     }
     let text = text_of(&html[content_start..text_end]);
     if !text.is_empty() {
-        return text;
+        return strip_trailing_bracket(&text);
     }
     // A title that begins with markup still shows all of its text, minus the
     // trailing bracket.
